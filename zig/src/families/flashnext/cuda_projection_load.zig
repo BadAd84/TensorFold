@@ -651,4 +651,5 @@ pub fn loadNativeHc(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, pre
 
 test {
     _ = @import("cuda_projection_load_test.zig");
+    _ = @import("cuda_projection_tail_test.zig");
 }
