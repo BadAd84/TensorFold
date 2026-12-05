@@ -80,6 +80,9 @@ pub const Block8 = struct {
     pub fn deinit(self: *Block8, a: std.mem.Allocator) void {
         a.free(self.codes);
         a.free(self.sinv);
+        self.* = undefined;
+    }
+};
 
 pub const Nvfp4 = struct {
     n: usize,
@@ -171,6 +174,7 @@ pub fn loadBlock8(a: std.mem.Allocator, d: *cuda.Driver, store: anytype, prefix:
     const tail = try readTail(a, store, prefix, names[heads..], k, nt);
     defer a.free(tail);
     return projection.fp8g(a, d, head.codes, head.sinv, head.n, k, tail, nt);
+}
 
 pub fn readNvfp4(a: std.mem.Allocator, store: anytype, prefix: []const u8) !Nvfp4 {
     var buf: [512]u8 = undefined;

@@ -589,6 +589,7 @@ fn blockTrial(a: std.mem.Allocator) !void {
 
 test "block FP8: every partial allocation on the way to the planes is freed" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, blockTrial, .{});
+}
 
 const FakeNvfp4 = struct {
     scratch: [1024]u8 = undefined,
