@@ -26,6 +26,13 @@ pub fn mode() !Mode {
 pub fn draft(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, artifact: *const core.proposal_vocab.Artifact, role: Mode) !wt.Q4 {
     const ids = artifact.ids();
     const affine = role == .affine4;
+    if (@import("cuda_int4_load.zig").headIsInt4(store)) {
+        // INT4-AutoRound: the GPTQ head's rows dequantized (drafts only propose; the verify keeps the target's tokens)
+        const rows = try @import("cuda_int4_load.zig").headRows(a, store, ids);
+        defer a.free(rows);
+        if (affine) return quantized(a, d, rows, ids.len);
+        return projection.dense(a, d, .{ .dtype = .bf16, .rank = 2, .shape = .{ ids.len, wt.dims, 1, 1, 1 }, .bytes = rows });
+    }
     const tensor = try store.tensor("language_model.lm_head.weight");
     if (tensor.dtype == .bf16) {
         if (!tensor.is(.bf16, &.{ wt.vocab, wt.dims })) return error.UnexpectedTensor;

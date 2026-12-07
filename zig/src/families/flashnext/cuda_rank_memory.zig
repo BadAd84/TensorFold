@@ -40,6 +40,8 @@ fn tensorBytes(name: []const u8, e: Entry, world: usize, rank: usize, split: boo
     if (rank != 0 and std.mem.indexOf(u8, name, ".mlp.shared_expert.") != null) return 0;
     if (std.mem.indexOf(u8, name, ".mlp.experts.") != null) {
         if (std.mem.endsWith(u8, name, ".weight_scale_2")) return bytes;
+        // INT4-AutoRound's GPTQ experts: the packed words and fp16 scales keep the checkpoint's sizes, qzeros stay
+        if (std.mem.endsWith(u8, name, ".qweight") or std.mem.endsWith(u8, name, ".scales")) return bytes;
         if (!std.mem.endsWith(u8, name, ".weight")) return 0;
         if (e.dtype != .u8 or e.rank != 2 or bytes % (8 * world) != 0) return error.UnexpectedTensor;
         // NVFP4 device blocks hold 128 code words and 16 scale words; a rank's whole experts average bytes / world.

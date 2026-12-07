@@ -4,6 +4,8 @@ const std = @import("std");
 const wt = @import("cuda_prompt_wt.zig");
 const gdn = @import("cuda_gdn.zig");
 const widths = @import("cuda_widths.zig");
+const core = @import("core");
+const gptq = core.quant.gptq;
 
 /// One config field and the value the kernels and buffers assume.
 const Want = struct { name: []const u8, value: i64 };
@@ -220,6 +222,22 @@ fn headOk(entries: std.json.ObjectMap) bool {
 /// The neurons a Living Weights pocket adds to each shared expert: cuda_widths.zig owns the limits and the name.
 const learned_key = widths.learned_key;
 
+/// The export's GPTQ config as core.quant.gptq admits it (`why` names a refusal); the int4 rows this family stores.
+fn gptqMismatch(gpa: std.mem.Allocator, root: std.json.ObjectMap, text: std.json.ObjectMap, why: *core.modelopt.Why) !?[]const u8 {
+    var c = (gptq.config(gpa, root, why) catch |e| switch (e) {
+        error.UnsupportedQuantization => return "quantization_config",
+        else => return e,
+    }) orelse return "quantization_config.quant_method";
+    defer c.deinit();
+    for ([_][]const u8{ "model.language_model.layers.0.mlp.experts.0.gate_proj", "model.language_model.layers.47.mlp.experts.511.down_proj" }) |m| {
+        if (!c.quantized(m)) return "quantization_config.routed_experts";
+    }
+    for ([_][]const u8{ "model.language_model.layers.0.linear_attn.in_proj_qkv", "model.language_model.layers.3.self_attn.q_proj", "model.language_model.layers.0.mlp.shared_expert.gate_proj", "model.language_model.layers.0.mlp.gate", "model.language_model.embed_tokens", "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up" }) |m| {
+        if (c.quantized(m)) return "quantization_config.dynamic";
+    }
+    return geometry(text);
+}
+
 /// The first semantic setting the kernels would ignore: eps, RoPE, gates, activations, layer roles, the head's layer.
 pub fn semantics(text: std.json.ObjectMap) ?[]const u8 {
     const eps = float(given(text, "rms_norm_eps") orelse return "rms_norm_eps") orelse return "rms_norm_eps";
@@ -279,15 +297,17 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Checked {
     const quant = if (root.get("quantization")) |v| (if (v == .object) v.object else null) else null;
     const is_tfq3 = @import("cuda_tfq3.zig").isTfq3(gpa, io, dir);
     const selected: Mode = if (is_tfq3) .tfq3 else if (quant != null) .affine else .modelopt;
+    var why: core.modelopt.Why = .{};
     var field = switch (selected) {
         .tfq3 => tfq3Mismatch(text, quant),
         .affine => mismatch(text, quant),
-        .modelopt => if (object(root, "quantization_config")) |q| modeloptMismatch(text, q) else "quantization",
+        .modelopt => if (object(root, "quantization_config")) |q| (if (given(q, "quant_method") != null and holds(q.get("quant_method").?, .{ .word = "gptq" })) try gptqMismatch(gpa, root, text, &why) else modeloptMismatch(text, q)) else "quantization",
     };
     if (field == null) if (given(root, "tie_word_embeddings")) |v| if (!holds(v, .{ .flag = false })) {
         field = "tie_word_embeddings";
     };
     if (field == null) return .{ .mode = selected, .widths = widthsOf(text).widths };
+    if (why.len != 0) std.log.err("flashnext: {s}", .{why.text()});
     std.log.err("flashnext: config.json's {s} differs from the supported Flash Next CUDA layout", .{field.?});
     return error.UnsupportedCheckpoint;
 }
@@ -345,6 +365,51 @@ fn served(gpa: std.mem.Allocator, text: *std.json.ObjectMap, rope_params: *std.j
     try text.put(gpa, "rope_parameters", .{ .object = rope_params.* });
     try mtp.put(gpa, "rope_theta", .{ .integer = 10_000_000 });
     try text.put(gpa, "mtp", .{ .object = mtp.* });
+}
+
+test "INT4-AutoRound's published GPTQ config is admitted through core.quant.gptq; what the family cannot store is named" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var text: std.json.ObjectMap = .empty;
+    var rope_params: std.json.ObjectMap = .empty;
+    var mtp: std.json.ObjectMap = .empty;
+    var kinds: std.json.Array = .init(a);
+    var ple: std.json.Array = .init(a);
+    try served(a, &text, &rope_params, &mtp, &kinds, &ple);
+    // config.json's quantization_config as azampatti/Qwen3.8-Flash-Next-125B-A5B-INT4-AutoRound publishes it
+    const published =
+        \\{"quant_method": "gptq", "bits": 4, "group_size": 128, "desc_act": false, "sym": true, "lm_head": true,
+        \\ "dynamic": {"+:.*lm_head$": {"bits": 4}, "-:.*linear_attn.*": {}, "-:.*self_attn.*": {},
+        \\ "-:.*hyper_connection.*": {}, "-:.*visual.*": {}, "-:.*shared_expert.*": {}, "-:.*\\.ple\\..*": {},
+        \\ "-:.*embed.*": {}, "-:.*fc_hidden.*": {}, "-:.*layers\\.48\\..*": {}, "-:.*\\.gate$": {}}}
+    ;
+    const Case = struct { drop: ?[]const u8 = null, add: ?[]const u8 = null, head: bool = true, bits: i64 = 4, refused: ?[]const u8 = null, why: []const u8 = "" };
+    const cases = [_]Case{
+        .{},
+        .{ .head = false }, // the "+:" rule stores the head int4 without the flag
+        .{ .head = false, .drop = "+:.*lm_head$", .refused = "quantization_config", .why = "quantization_config.lm_head" },
+        .{ .add = "-:.*experts.*", .refused = "quantization_config.routed_experts" },
+        .{ .drop = "-:.*shared_expert.*", .refused = "quantization_config.dynamic" },
+        .{ .drop = "-:.*hyper_connection.*", .refused = "quantization_config.dynamic" },
+        .{ .drop = "-:.*\\.gate$", .refused = "quantization_config.dynamic" },
+        .{ .bits = 8, .refused = "quantization_config", .why = "quantization_config.bits" },
+    };
+    for (cases) |c| {
+        var quant = (try std.json.parseFromSliceLeaky(std.json.Value, a, published, .{})).object;
+        var dynamic = quant.get("dynamic").?.object;
+        if (c.drop) |k| try std.testing.expect(dynamic.swapRemove(k));
+        if (c.add) |k| try dynamic.put(a, k, .{ .object = .empty });
+        try quant.put(a, "dynamic", .{ .object = dynamic });
+        try quant.put(a, "lm_head", .{ .bool = c.head });
+        try quant.put(a, "bits", .{ .integer = c.bits });
+        var root: std.json.ObjectMap = .empty;
+        try root.put(a, "quantization_config", .{ .object = quant });
+        var why: core.modelopt.Why = .{};
+        const got = try gptqMismatch(a, root, text, &why);
+        if (c.refused) |want| try std.testing.expectEqualStrings(want, got orelse "accepted") else try std.testing.expect(got == null);
+        if (c.why.len == 0) try std.testing.expectEqual(@as(usize, 0), why.len) else try std.testing.expect(std.mem.startsWith(u8, why.text(), c.why));
+    }
 }
 
 test "the served shapes pass and a 6-bit checkpoint or another width is named" {

@@ -89,6 +89,8 @@ pub const Kernels = struct {
     nvfp4: cuda.experts.Nvfp4Experts,
     /// Block-FP8 routed experts (the MTP head of NVIDIA's NVFP4 checkpoint; cuda_moe_native.zig).
     fp8: cuda.experts.Fp8Experts,
+    /// INT4-AutoRound's GPTQ int4 routed experts and lm_head (zig/src/cuda/int4.zig).
+    int4: cuda.int4.Kernels,
     /// TFQ3 routed experts (3/4/5-bit 2D-FWHT) when serving a TFQ3 checkpoint.
     tfq3: ?cuda.tfq3.Kernels = null,
     /// Opt-in grouped FP16 MMA TFQ3 routed MoE kernels (TF_FLASHNEXT_TFQ3_MMA).
@@ -151,6 +153,8 @@ pub const Kernels = struct {
         errdefer k.nvfp4.unload();
         k.fp8 = try cuda.experts.Fp8Experts.load(d, @intCast(sms));
         errdefer k.fp8.unload();
+        k.int4 = try cuda.int4.Kernels.load(d);
+        errdefer k.int4.deinit();
         if (tile_mode != .off) k.expert_tile = try cuda.experts_tile.Tile.load(d, @intCast(sms), tile_mode);
         errdefer if (k.expert_tile) |*tile| tile.unload();
         k.sum = try k.batch.function("fn_sum_slices");
@@ -218,6 +222,7 @@ pub const Kernels = struct {
     }
 
     pub fn deinit(k: *Kernels) void {
+        k.int4.deinit();
         if (k.tfq5) |*t| t.unload();
         if (k.tfq3) |*t| t.unload();
         if (k.expert_tile) |*tile| tile.unload();

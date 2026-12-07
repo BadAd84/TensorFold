@@ -22,6 +22,8 @@ pub const Projection = struct {
     /// rows [at, at + n) of the output held as BF16 beside a block-FP8 `native` whose rows there are zero
     tail: ?Tail = null,
     tail_w: ?cuda.DeviceBuffer = null,
+    /// INT4-AutoRound's GPTQ int4 matrix (the lm_head): words in `w`, scales in `s`; fn_int4.cu runs it
+    int4: ?@import("cuda").int4.Mat = null,
 
     pub const Tail = struct { native: cuda.qmmf.Weight, at: usize, n: usize };
 

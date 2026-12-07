@@ -140,6 +140,8 @@ fn formatOf(store: anytype, prefix: []const u8) !cuda.experts.Format {
     return switch (w.dtype) {
         .u8 => .nvfp4,
         .f8_e4m3 => .fp8g,
+        // BF16 experts (INT4-AutoRound's MTP layer) load through the block-FP8 loader, which re-codes them
+        .bf16 => .fp8g,
         else => error.UnsupportedQuantization,
     };
 }

@@ -3,6 +3,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const wt = @import("cuda_prompt_wt.zig");
 const routed = @import("cuda_modelopt_experts.zig");
+const int4_load = @import("cuda_int4_load.zig");
 const projections = @import("cuda_projection_load.zig");
 
 pub const Owned = struct {
@@ -13,6 +14,8 @@ pub const Owned = struct {
     tfq5: ?cuda.tfq5.OwnedMoeLayer = null,
     tfq5_tables: ?cuda.tfq5.UploadedTables = null,
     shared: [3]wt.Q4,
+    /// INT4-AutoRound's GPTQ int4 routed experts (fn_int4.cu); `experts` then holds no buffers
+    int4: ?int4_load.Owned = null,
     rank: usize,
     world: usize,
     split_shared: bool = false,
@@ -25,14 +28,21 @@ pub const Owned = struct {
         if (self.tfq3) |*t| t.deinit();
         if (self.tfq4_tables) |*b| b.free();
         if (self.tfq3_tables) |*b| b.free();
-        self.experts.free();
+        if (self.int4) |*q| q.free() else self.experts.free();
         for (&self.shared) |*p| p.free();
     }
 };
 
 pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, world: usize, rank: usize, split: bool) !Owned {
-    var e = try routed.load(a, d, store, prefix, world, rank);
-    errdefer e.free();
+    var q4: ?int4_load.Owned = null;
+    var e: routed.Owned = undefined;
+    if (int4_load.isInt4(store, prefix)) {
+        if (world != 1) return error.UnsupportedQuantization;
+        q4 = try int4_load.experts(a, d, store, prefix);
+        const z: cuda.DeviceBuffer = .{ .d = d, .ptr = 0, .len = 0 };
+        e = .{ .up = z, .down = z, .up_scale = z, .down_scale = z, .width = wt.moe_w, .dims = wt.dims, .count = wt.experts_n };
+    } else e = try routed.load(a, d, store, prefix, world, rank);
+    errdefer if (q4) |*q| q.free() else e.free();
     var shared: [3]wt.Q4 = @splat(wt.Q4.empty(d));
     errdefer for (&shared) |*p| p.free();
     var buf: [256]u8 = undefined;
@@ -52,5 +62,5 @@ pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []c
             if (shared[i].native == null) return error.UnsupportedQuantization;
         }
     }
-    return .{ .experts = e, .shared = shared, .rank = rank, .world = world, .split_shared = split, .shared_width = width };
+    return .{ .experts = e, .shared = shared, .int4 = q4, .rank = rank, .world = world, .split_shared = split, .shared_width = width };
 }

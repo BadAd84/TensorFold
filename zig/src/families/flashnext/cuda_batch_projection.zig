@@ -5,6 +5,12 @@ const hc = @import("cuda_batch_hc.zig");
 const Q4 = @import("cuda_projection.zig").Projection;
 
 pub fn lane(self: anytype, x: u64, xs: u64, w: Q4, out: u64, part: u64, m: usize, sk: usize) !usize {
+    // INT4-AutoRound's GPTQ int4 head: fn_int4.cu's dense rows
+    if (w.int4) |m4| {
+        if (sk != 1) return error.UnexpectedTensor;
+        try @import("cuda").int4.dense(&self.k.int4, self.stream, x, w.k, m4, out, false, m);
+        return 1;
+    }
     if (w.tail) |t| {
         // the FP8G rows over the whole output, its zero rows where the tail goes, then the tail copied in
         if (sk != 1 or self.s.tail == 0) return error.UnexpectedTensor;

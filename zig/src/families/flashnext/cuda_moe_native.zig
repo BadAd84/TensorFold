@@ -9,6 +9,7 @@ const Kernels = @import("cuda_batch_kernels.zig").Kernels;
 
 const dims = wt.dims;
 const experts_n = wt.experts_n;
+const int4_load = @import("cuda_int4_load.zig");
 
 /// moeBlockKeep's native layer: each routed pair's fp32 row into y [pairs, dims], the shared slot's on rank 0.
 pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, plan: cuda.grouped.Plan) !void {
@@ -62,7 +63,23 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
     const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
     if (clearsY(native.world, native.rank)) try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
     const side = try shared.fork(self, native, n);
-    switch (owned.format) {
+    if (native.int4) |q| {
+        // INT4-AutoRound: the GPTQ int4 gate/up SwiGLU and down (fn_int4.cu), the shared slot's items skipped.
+        // A call of int4_load.prompt_pairs routed pairs or more is a prompt call: its gate/up takes the 64-pair
+        // prompt kernel when the device took it and the call fits, and its down always does (re-planning the route
+        // after a decode gate/up, whose 16-pair plan a prompt down never reads); every other call is all decode.
+        const k4 = &self.k.int4;
+        const prompt = pairs >= int4_load.prompt_pairs;
+        const pgu = prompt and k4.pgu_ready and cuda.int4.gateUpPromptFits(q.ex, s.mixed, dims, s.moe_act);
+        const tile: usize = if (pgu) cuda.int4.prompt_tile else cuda.int4.plan_tile;
+        try self.k.router.route(self.stream, picks, pairs, e, tile, plan);
+        if (pgu) try cuda.int4.gateUpPrompt(k4, self.stream, s.mixed, dims, q.ex, plan, s.slots, e, s.moe_act, n, skip)
+        else try cuda.int4.gateUp(k4, self.stream, s.mixed, dims, q.ex, plan, s.slots, e, s.moe_act, n, skip, tile);
+        if (prompt) {
+            if (!pgu) try self.k.router.route(self.stream, picks, pairs, e, cuda.int4.prompt_tile, plan);
+            try cuda.int4.downPrompt(k4, self.stream, s.moe_act, q.ex.width, q.ex, plan, s.slots, e, s.y, true, n, skip);
+        } else try cuda.int4.down(k4, self.stream, s.moe_act, q.ex.width, q.ex, plan, s.slots, e, s.y, true, n, skip, tile);
+    } else switch (owned.format) {
         .nvfp4 => {
             const pt = nvfp4_tile.size(self.k, n);
             try self.k.router.route(self.stream, picks, pairs, e, pt, plan);

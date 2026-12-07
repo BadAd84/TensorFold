@@ -104,6 +104,7 @@ test "paged grouped prompts: every current attention route receives the sequence
     s.proj = 0x300000000;
     s.dummy = 0x400000000;
     s.native_part = 0;
+    s.tail = 0;
     s.cap = 4096;
     s.pos = 0x500000000;
     s.q = 0x600000000;
@@ -122,12 +123,16 @@ test "paged grouped prompts: every current attention route receives the sequence
     var lw: Layer = undefined;
     lw.heads = .full;
     lw.proj.native = null;
+    lw.proj.int4 = null;
+    lw.proj.tail = null;
     lw.proj.w.ptr = 0x1000;
     lw.proj.s.ptr = 0x2000;
     lw.proj.b.ptr = 0x3000;
     lw.proj.k = 7680;
     lw.proj.n = 13952;
     lw.out.native = null;
+    lw.out.int4 = null;
+    lw.out.tail = null;
     lw.out.w.ptr = 0x4000;
     lw.out.s.ptr = 0x5000;
     lw.out.b.ptr = 0x6000;
