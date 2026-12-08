@@ -209,8 +209,8 @@ test "an fp8 state's kept copy takes its own bytes and stays off the disk image;
     // the copy path's byte math: an fp8 state's buffer is its format's (the boot probe copies words + this)
     for ([_]usize{ 0, 1, 4, 513, 32768 }) |at| {
         try std.testing.expectEqual(snap.bytes(at, false, .full), snap.bytesFor(.bf16, at, false, .full, snap.no_extra));
-        // all 13 layers' rows (the model's 12 and the draft head's) 992 bytes a token smaller each
-        try std.testing.expectEqual(at * 13 * (2048 - 1056), snap.bytes(at, false, .full) - snap.bytesFor(.fp8, at, false, .full, snap.no_extra));
+        // the 12 model layers' rows 992 bytes a token smaller each; a drafted state's head layer too
+        try std.testing.expectEqual(at * 12 * (2048 - 1056), snap.bytes(at, false, .full) - snap.bytesFor(.fp8, at, false, .full, snap.no_extra));
         try std.testing.expectEqual(at * 13 * (2048 - 1056), snap.bytes(at, true, .full) - snap.bytesFor(.fp8, at, true, .full, snap.no_extra));
     }
     // an fp8 state has no bf16-shaped disk image (partsOf names snap.shape's rows): it stays off disk

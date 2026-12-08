@@ -169,11 +169,12 @@ const Runs = struct {
 test "a resumed image prompt skips only the tower runs its kept state holds, and splices a cold pass's rows" {
     const t = std.testing;
     const px: []const f32 = &.{};
-    // two 64x128 grids fill one call's patches; the third starts a run of its own
+    // two max_patches/2-patch grids fill one call's patches; the third starts a run of its own
+    const gw = max_patches / 128;
     const images = [_]Image{
-        .{ .pixels = px, .gh = 64, .gw = 128, .at = 10, .tokens = 4 },
-        .{ .pixels = px, .gh = 64, .gw = 128, .at = 20, .tokens = 4 },
-        .{ .pixels = px, .gh = 64, .gw = 128, .at = 40, .tokens = 4 },
+        .{ .pixels = px, .gh = 64, .gw = gw, .at = 10, .tokens = 4 },
+        .{ .pixels = px, .gh = 64, .gw = gw, .at = 20, .tokens = 4 },
+        .{ .pixels = px, .gh = 64, .gw = gw, .at = 40, .tokens = 4 },
     };
     var cold_rows: [12]u32 = @splat(0xdead);
     var cold: Runs = .{ .rows = &cold_rows };

@@ -43,7 +43,12 @@ pub fn pooledBytes(cap: usize) usize {
 
 /// Every attention layer's contiguous caches for `cap` positions: keys, values, indexer keys and pooled blocks.
 fn attnBytes(cap: usize, h: Heads) usize {
-    return attn_n * (2 * kvBytes(cap, h) + indexBytes(cap) + pooledBytes(cap));
+    return attnBytesFor(.bf16, cap, h);
+}
+
+/// Every layer's keys and values in `format` (cuda_kv.zig's kvRow: the pair); the indexer and pooled stay bf16.
+fn attnBytesFor(format: kvf.Kv, cap: usize, h: Heads) usize {
+    return attn_n * (kvBytesFor(format, cap, h) + indexBytes(cap) + pooledBytes(cap));
 }
 
 /// Device bytes `Engine.newSeq(cap)` allocates: conv tails, recurrent states, KV with indexer keys, the n-gram tail.
@@ -61,12 +66,18 @@ pub fn seqBytesFor(format: @import("cuda_kv.zig").Kv, cap: usize, h: Heads) usiz
 
 /// Contiguous storage or the page diagnostic's rounded arena and table, with every live allocation priced.
 pub fn seqBytesPaged(cap: usize, tokens: usize, h: Heads) !usize {
+    return seqBytesPagedFor(.bf16, cap, tokens, h);
+}
+
+/// seqBytesPaged with the pages' rows in `format` (--kv-cache): the arena prices the format's own rows.
+pub fn seqBytesPagedFor(format: kvf.Kv, cap: usize, tokens: usize, h: Heads) !usize {
     if (cap == 0 or cap > max_tokens) return error.BadFlashNextPageTest;
-    if (tokens == 0) return seqBytes(cap, h);
+    if (tokens == 0) return seqBytesFor(format, cap, h);
     // the pages hold the whole layer's KV rows (cuda_pages.zig): a rank's half heads take none
     if (!h.eql(.full)) return error.FlashNextPagesUnsupported;
-    const p = try pages.checkedLayout(.bf16, cap, tokens);
-    return std.math.add(usize, seqBytes(cap, h) - attnBytes(cap, h), p.total) catch error.BadFlashNextPageTest;
+    const p = try pages.checkedLayout(format, cap, tokens);
+    const fixed = seqBytesFor(format, cap, h) - attnBytesFor(format, cap, h);
+    return std.math.add(usize, fixed, p.total) catch error.BadFlashNextPageTest;
 }
 
 test "a sequence's device bytes grow by the twelve attention layers' keys, values, indexer keys and pooled blocks" {
@@ -93,7 +104,8 @@ test "a stream at 65,536 tokens: 1.84 GiB with the whole layer, 1.04 GiB with a 
     try std.testing.expectEqual(@as(usize, 1_114_877_952), seqBytes(cap, .half));
     try std.testing.expectEqual(@as(usize, 30720), convBytes(.half));
     try std.testing.expectEqual(@as(usize, 1_572_864), stateBytes(.half));
-    try std.testing.expectEqual(@as(usize, cap * 512), kvBytes(cap, .half));
+    // kvBytes is the keys-and-values pair of one layer: an fp8 half-head layer's rows are its codes and scales
+    try std.testing.expectEqual(@as(usize, cap * 1024), kvBytes(cap, .half));
 }
 
 test "the page diagnostic prices the whole layer's pages and refuses a rank's half of the heads" {

@@ -151,7 +151,7 @@ pub const Draft = struct {
     /// bytes with the head's cache in `format` (cuda_kv.zig): an fp8 head layer takes 1,056 bytes a position.
     pub fn bytesFor(format: kvf.Kv, cap: usize, draft_n: usize, rows: usize, h: Heads) usize {
         const l = Layout.of(h);
-        const head = 2 * sizes.kvBytesFor(format, cap, head_heads) + sizes.indexBytes(cap) + sizes.pooledBytes(cap);
+        const head = sizes.kvBytesFor(format, cap, head_heads) + sizes.indexBytes(cap) + sizes.pooledBytes(cap);
         const log = if (late()) logBytes() else 0;
         return head + @max(rows, l.rows) * wide * 2 + wide * 2 + l.rows * vocab * 2 + draft_n * 2 + bestBytes(l.rows) + l.saved + linear_n * l.state + log;
     }

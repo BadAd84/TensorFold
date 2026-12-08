@@ -60,6 +60,7 @@ const loop_state = @import("cuda_loop_state.zig");
 pub const seqBytes = sizes.seqBytes;
 pub const seqBytesFor = sizes.seqBytesFor;
 pub const seqBytesPaged = sizes.seqBytesPaged;
+pub const seqBytesPagedFor = sizes.seqBytesPagedFor;
 pub const pooledBytes = sizes.pooledBytes;
 const Heads = @import("cuda_heads.zig").Heads;
 const round_graph = @import("cuda_round_graph.zig");

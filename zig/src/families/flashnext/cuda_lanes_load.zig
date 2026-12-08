@@ -174,7 +174,15 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         own.engine.carve = plan; // last: nothing after it fails, so the errdefer never closes the engine's
     }
     var facts = own.facts();
-    if (own.head != null) facts.draft_kv = .{ .bytes = 2 * @import("cuda_seq_bytes.zig").kvBytes(window, .full), .dtype = .bf16, .scope = .stream_limit };
+    if (own.head != null) facts.draft_kv = .{
+        // a contiguous stream's head cache rides the engine's format; a pool lane's stays bf16
+        .bytes = if (page_tokens == 0) @import("cuda_seq_bytes.zig").kvBytesFor(own.engine.kv, window, .full) else 2 * @import("cuda_seq_bytes.zig").kvBytes(window, .full),
+        .dtype = switch (own.engine.kv) {
+            .fp8 => .fp8,
+            .bf16 => .bf16,
+        },
+        .scope = .stream_limit,
+    };
     return .{
         .layout = own.kv.layout,
         .vision = own.vision,
@@ -210,7 +218,12 @@ pub fn comparison(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, ctx:
 
 /// A stream's own sequence at a `window`-token cache in format `kv` (bf16 prices the page diagnostic's arena too).
 pub fn seqBytesOf(kv: prompt.kv_format.Kv, window: usize, page_tokens: usize, h: @import("cuda_heads.zig").Heads) !usize {
-    return if (kv == .bf16) try prompt.seqBytesPaged(window, page_tokens, h) else prompt.seqBytesFor(kv, window, h);
+    if (page_tokens == 0) return prompt.seqBytesFor(kv, window, h);
+    // TF_FLASHNEXT_KV_PAGES prices a stream's pages in the engine's own format (a bf16 engine's rows as before)
+    return switch (kv) {
+        .bf16 => try prompt.seqBytesPaged(window, page_tokens, h),
+        .fp8 => try prompt.seqBytesPagedFor(.fp8, window, page_tokens, h),
+    };
 }
 
 /// Device bytes each admitted stream allocates at a `window`-token cache: its sequence, the head's cache and any pages.
