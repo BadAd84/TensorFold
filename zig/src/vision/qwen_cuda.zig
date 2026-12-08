@@ -18,8 +18,9 @@ pub const grid_side = weights.grid_side; // sqrt(num_position_embeddings 2304)
 pub const eps: f32 = 1e-6;
 /// Blocks a tower has at most; its heads are 64 or 72 wide (qwen_vision.cu's attention instances).
 pub const max_depth = 32;
-/// One tower call's patches at most: a 4,096-token image's.
-pub const max_patches = 16384;
+/// One tower call's patches at most: a 16384-token image's (max_image_tokens' 4 patches a token), so the
+/// tower's prepare takes the images production's launcher asks for; the scratch grows with it (~2.6 GiB here).
+pub const max_patches = 65536;
 const workspace_bytes = 32 << 20;
 
 /// The tower's shape and its placeholders' ids, from core/qwen_vl's settings of the checkpoint.

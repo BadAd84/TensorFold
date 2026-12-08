@@ -3,9 +3,10 @@ const std = @import("std");
 const cuda = @import("cuda");
 const lanes = @import("lanes");
 const vision = @import("qwen_cuda.zig");
+pub const max_image_tokens = 16384;
 pub const Limits = struct { image_tokens: u32 = 4096, max_images: u32 = 4 };
 pub fn checkLimits(l: Limits) !void {
-    if (l.image_tokens == 0 or l.image_tokens > 4096 or l.max_images == 0 or l.max_images > 64)
+    if (l.image_tokens == 0 or l.image_tokens > max_image_tokens or l.max_images == 0 or l.max_images > 64)
         return error.BadImageLimits;
 }
 pub const Run = extern struct {
@@ -201,5 +202,6 @@ test "an image plan bounds its grids, counts and limits, and lays out interleave
     try std.testing.expectError(error.BadImagePlaceholders, Plan.init(a, 5, &.{.{ .at = 2, .gh = 4, .gw = 4 }}, .{}));
     try std.testing.expectError(error.BadImageCount, Plan.init(a, 20, &.{ .{ .at = 2, .gh = 2, .gw = 2 }, .{ .at = 8, .gh = 2, .gw = 2 } }, .{ .max_images = 1 }));
     try std.testing.expectError(error.BadImageLimits, checkLimits(.{ .max_images = 65 }));
-    try std.testing.expectError(error.BadImageLimits, checkLimits(.{ .image_tokens = 4097 }));
+    try std.testing.expectError(error.BadImageLimits, checkLimits(.{ .image_tokens = max_image_tokens + 1 }));
+    try checkLimits(.{ .image_tokens = max_image_tokens, .max_images = 64 });
 }
