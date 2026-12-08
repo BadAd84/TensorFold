@@ -110,6 +110,15 @@ its path.
   tail, plus 28 KiB a token of keys, values and indexer keys, and with drafts its MTP head's cache.
 - `TF_CUDA_CARVEOUT=1` (experimental, GB10, one rank) keeps one stream's first attention planes in the display
   carveout, and the memory budget counts them out of device memory; see [CUDA](cuda.md).
+- `TF_FLASHNEXT_KV_PAGES=n` with `--kv-cache fp8`: the pool's pages hold the 12 layers' keys and values as the e4m3 rows below
+  (18,880 bytes a token with the MTP head's bf16 layer, against 30,784) and attention reads them through each stream's
+  page table with the contiguous fp8 kernels' sums; a capacity setting, off unless set.
+- `--kv-cache fp8` (one rank, the engine's own glue; not with `--slide`, a captured set or
+  `--learn-conversations`) keeps keys and values as e4m3 codes with a power-of-two scale a position and KV head: 1,056 bytes
+  a position and layer instead of 2,048, so a token's caches take about 18.4 KiB instead of 30 KiB (the 12 layers';
+  the MTP head's cache stays bf16). The indexer's keys, the pooled blocks and the DeltaNet states stay bf16. Attention reads the codes widened to
+  bf16 exactly, so it is the bf16 kernels' arithmetic on rows rounded to e4m3: lossy against a bf16 cache, deterministic
+  for a given prompt. bf16 stays the default.
 - `--no-drafts` serves without the MTP head; `"draft": false` on a request does the same for that request.
 - `TF_FLASHNEXT_READOUT_ROWS` (default 64, `0` never) is the rows from which the hyper-connection read-out takes the prompt
   tiles. Same bits either way; `128` keeps 16-stream decode rounds on the row kernels, up to 7% quicker on a GB10.

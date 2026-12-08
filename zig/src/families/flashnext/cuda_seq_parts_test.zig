@@ -79,6 +79,7 @@ test "a lane stream's cache from a reused parts block takes the carveout's first
     engine.chunk = 16;
     engine.round_graph = .{};
     engine.heads = .full;
+    engine.kv = .bf16;
     engine.carve = null;
 
     // A whole free carveout of 256 MiB, the load plan fitted to this engine's window (cuda_lanes_load's shape).
@@ -132,6 +133,7 @@ test "newSeqIn with no carve plan: no carved planes, every buffer its own" {
     engine.chunk = 16;
     engine.round_graph = .{};
     engine.heads = .full;
+    engine.kv = .bf16;
     engine.carve = null;
 
     var block = try cuda.DeviceBuffer.alloc(&d, seq_parts.seqPartsBytes(engine.heads));
@@ -180,6 +182,7 @@ test "carved planes: a failed buffer after take returns the planes and frees the
     engine.chunk = 16;
     engine.round_graph = .{};
     engine.heads = .full;
+    engine.kv = .bf16;
     const room = carve_mod.planeBytes(.key, 2048, .full) + carve_mod.planeBytes(.value, 2048, .full);
     const host = try a.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), room);
     defer a.free(host);

@@ -7,6 +7,7 @@ pub fn open(err: anyerror) ?[]const u8 {
         error.FlashNextRanksNeedModelopt => "--tp 2 splits Flash Next's ModelOpt and TFQ checkpoints only; serve this MLX checkpoint on one GPU, without --tp",
         error.FlashNextRanksOnCapturedGlue => "--tp 2 runs Flash Next's own glue, not a captured set: set TENSORFOLD_CUDA_KERNELS=native, or serve on one GPU",
         error.BadFlashNextKvPages, error.BadFlashNextPageTest, error.FlashNextPagesUnsupported, error.FlashNextCarveoutUnsupported, error.UnsupportedCheckpoint => explain(err),
+        error.Fp8KvUnsupported => "--kv-cache fp8 runs on Flash Next's own glue on one rank: serve it without --tp, --slide or TENSORFOLD_CUDA_KERNELS, or without --kv-cache fp8",
         error.UnsupportedLearningFormat, error.TrainingOnCapturedGlue => explain(err),
         error.VisionWithoutTower => @import("engine_api").visionWords("this Flash Next checkpoint", err),
         else => null,

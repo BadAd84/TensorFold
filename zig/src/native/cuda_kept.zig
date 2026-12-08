@@ -69,6 +69,8 @@ pub fn Kept(comptime V: type) type {
 
         /// Image ranges between `host` and the state's buffers; `host` is the store's: every copy lands before return.
         fn copy(t: *Target, st: *State, ranges: Ranges, host: []u8, out: bool) !void {
+            // a family whose kept states cannot take this image refuses here (Flash Next's fp8 rows)
+            if (@hasDecl(V, "copyable")) try V.copyable(st);
             const d = driver(t);
             const s = stream(t);
             // a later range's failure leaves earlier copies queued on `host`, which its caller then frees or reuses

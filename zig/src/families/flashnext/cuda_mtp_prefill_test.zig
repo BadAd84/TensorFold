@@ -23,6 +23,18 @@ const CacheTri = struct {
         return false;
     }
 
+    pub fn attnPrepKv8(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {
+        unreachable; // the fake tower serves no --kv-cache fp8
+    }
+
+    pub fn attnChunksKv8(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {
+        unreachable; // the fake tower serves no --kv-cache fp8
+    }
+
+    pub fn attnFusedKv8(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype) !void {
+        unreachable; // the fake tower serves no --kv-cache fp8
+    }
+
     pub fn attnPrep(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, q: u64, kc: u64, vc: u64, iq: u64, ikc: u64, _: anytype, _: anytype, _: anytype, n: usize, _: anytype, _: anytype, _: anytype) !void {
         fill(q, n * 4, 0x11);
         fill(iq, n * 4, 0x22);

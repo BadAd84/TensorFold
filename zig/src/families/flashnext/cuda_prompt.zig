@@ -8,6 +8,7 @@ const load = @import("cuda_prompt_load.zig");
 pub const batch = @import("cuda_batch.zig");
 const fb = @import("cuda_fn_back.zig");
 const pocket = @import("cuda_pocket.zig");
+pub const kv_format = @import("cuda_kv.zig");
 const chunks = @import("cuda_chunk.zig");
 const layers_n = weights.layers_n;
 const linear_n = weights.linear_n;
@@ -57,6 +58,7 @@ pub const max_tokens: usize = weights.window;
 const sizes = @import("cuda_seq_bytes.zig");
 const loop_state = @import("cuda_loop_state.zig");
 pub const seqBytes = sizes.seqBytes;
+pub const seqBytesFor = sizes.seqBytesFor;
 pub const seqBytesPaged = sizes.seqBytesPaged;
 pub const pooledBytes = sizes.pooledBytes;
 const Heads = @import("cuda_heads.zig").Heads;
@@ -111,6 +113,8 @@ pub const Engine = struct {
     loop: ?*loop_state.Loop = null,
     /// A loaded projection carries a BF16 tail (cuda_projection.zig): the scratch holds the [cap, tail_n] staging rows.
     tail_loaded: bool = false,
+    /// The attention caches' format of every sequence this engine makes (--kv-cache); set before the first newSeq.
+    kv: kv_format.Kv = .bf16,
     pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8) !*Engine {
         return initRank(gpa, io, driver, stream, model_dir, 1, 0);
     }
@@ -137,6 +141,7 @@ pub const Engine = struct {
         e.round_graph = .{};
         e.graphs = .{};
         e.loop = null;
+        e.kv = .bf16;
         errdefer for (e.layers[0..e.n_layers]) |*l| l.free(gpa);
         e.model_dir = try gpa.dupe(u8, model_dir);
         errdefer gpa.free(e.model_dir);
@@ -287,7 +292,7 @@ pub const Engine = struct {
     pub fn newSeq(e: *Engine, cap: usize) !Seq {
         if (cap == 0 or cap > max_tokens) return error.UnexpectedTensor;
         const test_pages = try pages.pageTest();
-        return e.newSeqOn(cap, if (test_pages > 0) try pages.testPages(e.gpa, e.driver, e.stream.*, cap, test_pages) else null);
+        return e.newSeqOn(cap, if (test_pages > 0) try pages.testPages(e.gpa, e.driver, e.stream.*, e.kv, cap, test_pages) else null);
     }
     /// A fresh cache whose attention caches are `given` pages (owned by the cache from here), else contiguous.
     pub fn newSeqOn(e: *Engine, cap: usize, given: ?pages.Paged) !Seq {
@@ -300,6 +305,7 @@ pub const Engine = struct {
             .gen = @import("cuda_window_graph.zig").nextGen(),
             .stream = e.stream.*,
             .heads = e.heads,
+            .kv = e.kv,
             .paged = paged,
             .conv = &.{},
             .state = &.{},
@@ -321,8 +327,8 @@ pub const Engine = struct {
         seq.state = try zeros(e.gpa, e.driver, e.stream.*, linear_n + loop_state.slotsOf(e.loop)[0], sizes.stateBytes(e.heads), &.{});
         // TF_CUDA_CARVEOUT: a contiguous cache's first planes in the carveout while no other cache holds it
         if (seq.paged == null) if (e.carve) |c| try c.take(&seq.carved, cap);
-        seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try zeros(e.gpa, e.driver, e.stream.*, attn_n + loop_state.slotsOf(e.loop)[1], sizes.kvBytes(cap, e.heads), seq.carved.of(.key));
-        seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try zeros(e.gpa, e.driver, e.stream.*, attn_n + loop_state.slotsOf(e.loop)[1], sizes.kvBytes(cap, e.heads), seq.carved.of(.value));
+        seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try zeros(e.gpa, e.driver, e.stream.*, attn_n + loop_state.slotsOf(e.loop)[1], cap * e.kv.keyRow(e.heads), seq.carved.of(.key));
+        seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try zeros(e.gpa, e.driver, e.stream.*, attn_n + loop_state.slotsOf(e.loop)[1], cap * e.kv.valueRow(e.heads), seq.carved.of(.value));
         seq.ikc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .index) else try zeros(e.gpa, e.driver, e.stream.*, attn_n + loop_state.slotsOf(e.loop)[1], sizes.indexBytes(cap), seq.carved.of(.index));
         seq.pooled = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .pooled) else try zeros(e.gpa, e.driver, e.stream.*, attn_n + loop_state.slotsOf(e.loop)[1], pooledBytes(cap), seq.carved.of(.pooled));
         seq.tail = try cuda.DeviceBuffer.alloc(e.driver, ple_tail_n * wide * 2);
@@ -510,10 +516,11 @@ pub const Seq = struct {
     cap: usize,
     /// The model as shipped: no learned neuron acts on its rows (a lesson writer's and its judge's reads).
     untaught: bool = false,
-
+    /// The format of kc and vc (the engine's --kv-cache).
+    kv: kv_format.Kv = .bf16,
     /// The caches a batched pass reads and leaves; `scores` the engine's block scores (Engine.reserveScores).
     pub fn view(s: *Seq, scores: u64) batch.SeqState {
-        return .{ .gen = s.gen, .media = if (s.media) |*m| m.view() else null, .conv = s.conv, .state = s.state, .kc = s.kc, .vc = s.vc, .ikc = s.ikc, .pooled = s.pooled, .tail = s.tail, .history = &s.history, .cap = s.cap, .scores = scores, .pg = s.pg() };
+        return .{ .gen = s.gen, .media = if (s.media) |*m| m.view() else null, .conv = s.conv, .state = s.state, .kc = s.kc, .vc = s.vc, .ikc = s.ikc, .pooled = s.pooled, .tail = s.tail, .history = &s.history, .cap = s.cap, .scores = scores, .pg = s.pg(), .kv = s.kv };
     }
 
     /// The attention kernels' page argument (zero: contiguous caches).
@@ -560,4 +567,5 @@ test {
     _ = @import("cuda_prompt_test.zig");
     _ = chunks;
     _ = sizes;
+    _ = kv_format;
 }

@@ -56,6 +56,7 @@ pub fn run(comptime Cuda: type, comptime open: anytype, comptime restore: anytyp
     var driver = Device.driver();
     var stream: cuda.Stream = .{ .d = &driver, .handle = null };
     var engine: prompt.Engine = undefined;
+    engine.kv = .bf16;
     engine.gpa = a;
     engine.driver = &driver;
     engine.stream = &stream;
@@ -148,6 +149,7 @@ fn follower(comptime Cuda: type, frames: []const wire.Header, setup: *const fn (
     var driver = Device.driver();
     var stream: cuda.Stream = .{ .d = &driver, .handle = null };
     var engine: prompt.Engine = undefined;
+    engine.kv = .bf16;
     engine.gpa = a;
     engine.driver = &driver;
     engine.stream = &stream;

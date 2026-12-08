@@ -20,6 +20,7 @@ fn Rig(comptime Cuda: type, comptime drop: anytype) type {
             r.driver = fixtures.fakeDriver();
             r.stream = .{ .d = &r.driver, .handle = null };
             r.engine = undefined;
+            r.engine.kv = .bf16;
             r.engine.gpa = a;
             r.engine.driver = &r.driver;
             r.engine.stream = &r.stream;

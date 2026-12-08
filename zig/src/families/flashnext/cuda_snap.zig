@@ -8,6 +8,7 @@ const Draft = @import("cuda_mtp_draft.zig").Draft;
 const pages = @import("cuda_pages.zig");
 const sizes = @import("cuda_seq_bytes.zig");
 const Heads = @import("cuda_heads.zig").Heads;
+const Kv = @import("cuda_kv.zig").Kv;
 
 const index_row = wt.index_dim * 2;
 const tail_bytes = wt.ple_tail_n * wt.wide * 2;
@@ -20,14 +21,14 @@ pub const ladder = .{ .tokens = 8192, .most = 4 };
 /// A state's shape for its disk image (cuda_disk.zig, one rank, the whole layer): layer counts and bytes a row.
 pub const shape = .{ .linear = wt.linear_n, .attn = wt.attn_n, .conv = sizes.convBytes(.full), .state = sizes.stateBytes(.full), .kv_row = Heads.full.kvRow(), .index_row = index_row, .ratio = wt.index_ratio, .tail = tail_bytes };
 
-/// One attention cache's first `at` key, value and indexer-key rows at heads `h`, and the pooled blocks they complete.
-fn attnBytes(at: usize, h: Heads) usize {
-    return at * (2 * h.kvRow() + index_row) + at / wt.index_ratio * index_row;
+/// One attention cache's first `at` key, value and indexer-key rows at heads `h` in `format`, and the pooled blocks.
+fn attnBytes(format: Kv, at: usize, h: Heads) usize {
+    return at * (format.kvRow(h) + index_row) + at / wt.index_ratio * index_row;
 }
 
 /// Device bytes a state at the model's heads `h` after `at` tokens takes: fixed DeltaNet pieces, attention by token.
 pub fn bytes(at: usize, head: bool, h: Heads) usize {
-    return bytesOf(at, head, h, no_extra);
+    return bytesFor(.bf16, at, head, h, no_extra);
 }
 
 /// --loop-adapter's extra DeltaNet and attention slots a sequence holds past linear_n and attn_n (Loop.slots).
@@ -39,10 +40,10 @@ pub fn extraOf(seq: *const prompt.Seq) Extra {
     return .{ seq.conv.len -| wt.linear_n, seq.kc.len -| wt.attn_n };
 }
 
-/// `bytes` with `x` extra slots: each DeltaNet one a layer's conv window and state, each attention one its rows.
-pub fn bytesOf(at: usize, head: bool, h: Heads, x: Extra) usize {
-    const own = (wt.linear_n + x[0]) * (sizes.convBytes(h) + sizes.stateBytes(h)) + (wt.attn_n + x[1]) * attnBytes(at, h) + tail_bytes;
-    return own + if (head) attnBytes(at, head_heads) else 0;
+/// bytes with the caches (and the head's) in `format`: fp8 takes 1,056 bytes of keys and values a layer and token.
+pub fn bytesFor(format: Kv, at: usize, head: bool, h: Heads, x: Extra) usize {
+    const own = (wt.linear_n + x[0]) * (sizes.convBytes(h) + sizes.stateBytes(h)) + (wt.attn_n + x[1]) * attnBytes(format, at, h) + tail_bytes;
+    return own + if (head) attnBytes(.bf16, at, head_heads) else 0;
 }
 
 /// One kept state; `head`: it holds the MTP head's cache over the same rows, which a drafting stream needs.
@@ -54,6 +55,9 @@ pub const Snap = struct {
     head: bool,
     /// The model's heads its pieces hold (the saved sequence's): a sequence of other heads cannot take it.
     heads: Heads = .full,
+    /// The format of the attention rows it holds (the saved sequence's --kv-cache).
+    kv: Kv = .bf16,
+
     /// The extra passes' slots past the model's own (--loop-adapter): only a sequence with the same takes it; no disk.
     extra: Extra = no_extra,
 };
@@ -73,9 +77,9 @@ pub const layout = struct {
     pub fn state(li: usize) u64 {
         return wt.linear_n * conv_bytes + li * state_bytes;
     }
-    /// The n-gram tail of a state after `n` tokens (after every attention cache's rows).
-    pub fn tail(n: usize) u64 {
-        return wt.linear_n * (conv_bytes + state_bytes) + wt.attn_n * attnBytes(n, .full);
+    /// The n-gram tail of a state after `n` tokens with its caches in `format` (after every attention cache's rows).
+    pub fn tail(n: usize, format: Kv) u64 {
+        return wt.linear_n * (conv_bytes + state_bytes) + wt.attn_n * attnBytes(format, n, .full);
     }
 };
 
@@ -83,30 +87,36 @@ const Way = enum { save, restore, rows };
 
 /// A piece `move` copies: `layers` buffers of `n` bytes, rows of `row` bytes (0: whole) a `per`-position block each.
 pub const Piece = struct { layers: usize, n: usize, row: usize = 0, per: usize = 1 };
-
-/// `move`'s pieces in order at `at` and the model's heads `h` (the disk image's at full): DeltaNet, attention, tail.
+/// `move`'s pieces and how many of them a state has (7, or 11 with the draft head).
 pub const Order = struct { p: [11]Piece, len: usize };
-
-pub fn order(at: usize, head: bool, h: Heads) Order {
-    return orderOf(at, head, h, no_extra);
-}
 
 /// `order` with `x` extra slots, each after its kind's own layers in slice order (the same bytes at none).
 pub fn orderOf(at: usize, head: bool, h: Heads, x: Extra) Order {
+    return orderFor(.bf16, at, head, h, .bf16, x);
+}
+
+/// `move`'s pieces in order at `at`, heads `h`, the caches' `format` (the head's at full): DeltaNet, attention, tail.
+pub fn orderFor(format: Kv, at: usize, head: bool, h: Heads, head_format: Kv, x: Extra) Order {
     var o: [11]Piece = undefined;
     o[0] = .{ .layers = wt.linear_n + x[0], .n = sizes.convBytes(h) };
     o[1] = .{ .layers = wt.linear_n + x[0], .n = sizes.stateBytes(h) };
-    o[2..6].* = attnOrder(wt.attn_n + x[1], at, h);
+    o[2..6].* = attnOrder(wt.attn_n + x[1], at, h, format);
     o[6] = .{ .layers = 1, .n = tail_bytes };
-    if (head) o[7..11].* = attnOrder(1, at, head_heads);
+    if (head) o[7..11].* = attnOrder(1, at, head_heads, head_format);
     return .{ .p = o, .len = if (head) 11 else 7 };
 }
 
+pub fn order(at: usize, head: bool, h: Heads) Order {
+    return orderFor(.bf16, at, head, h, .bf16, no_extra);
+}
+
 /// An attention cache's pieces for `at` rows: complete pooled blocks only (the rest pool again as later rows land).
-fn attnOrder(layers: usize, at: usize, h: Heads) [4]Piece {
+fn attnOrder(layers: usize, at: usize, h: Heads, format: Kv) [4]Piece {
+    const key_row = format.keyRow(h);
+    const value_row = format.valueRow(h);
     return .{
-        .{ .layers = layers, .n = at * h.kvRow(), .row = h.kvRow() },
-        .{ .layers = layers, .n = at * h.kvRow(), .row = h.kvRow() },
+        .{ .layers = layers, .n = at * key_row, .row = key_row },
+        .{ .layers = layers, .n = at * value_row, .row = value_row },
         .{ .layers = layers, .n = at * index_row, .row = index_row },
         .{ .layers = layers, .n = at / wt.index_ratio * index_row, .row = index_row, .per = wt.index_ratio },
     };
@@ -118,12 +128,12 @@ const max_passes = @import("loop_adapter.zig").max_passes;
 /// A state's parts at most: every layer of the 11 pieces `order` names, each model layer once a pass at most.
 const max_parts = max_passes * (2 * wt.linear_n + 4 * wt.attn_n) + 1 + 4;
 
-/// The sequence's pieces (the head's too, with `d`) as walk parts in `orderOf`'s order, `of[k]` part k's piece.
+/// The sequence's pieces (the head's too, with `d`) as walk parts in `orderFor`'s order, `of[k]` part k's piece.
 fn parts(seq: *prompt.Seq, d: ?*Draft, at: usize, out: *[max_parts]W.Part, of: *[max_parts]u8) ![]const W.Part {
     const x = extraOf(seq);
     // the extra passes' caches are contiguous slices only (paging is refused beside the adapter)
     if (x[1] != 0 and seq.paged != null) return error.SnapShape;
-    const o = orderOf(at, d != null, seq.heads, x);
+    const o = orderFor(seq.kv, at, d != null, seq.heads, .bf16, x);
     var bufs: [11][]cuda.DeviceBuffer = undefined;
     bufs[0..7].* = .{ seq.conv, seq.state, seq.kc, seq.vc, seq.ikc, seq.pooled, (&seq.tail)[0..1] };
     if (d) |h| bufs[7..11].* = .{ (&h.kc)[0..1], (&h.vc)[0..1], (&h.ikc)[0..1], (&h.pooled)[0..1] };
@@ -138,11 +148,12 @@ fn parts(seq: *prompt.Seq, d: ?*Draft, at: usize, out: *[max_parts]W.Part, of: *
             const head = pi >= 7 and d != null and d.?.pg.pt != 0;
             if ((pi >= 2 and pi < 6) or head) if (seq.paged) |*pg| {
                 const part: pages.Part = @fromBackingInt(@intCast(if (head) pi - 7 else pi - 2));
-                const row = pages.rowBytes(part);
+                const at_layer = if (head) wt.attn_n else layer;
+                const row = pg.rowBytesAt(at_layer, part);
                 if (row != p.row) return error.SnapShape;
                 const span = pages.rows(part, pg.tokens) * row;
                 const live = pg.at(if (head) wt.attn_n else layer, part);
-                out[n] = .{ .live = live, .len = p.n, .span = span, .page = pages.pageBytesOf(pg.tokens, pg.layers) };
+                out[n] = .{ .live = live, .len = p.n, .span = span, .page = pages.pageBytesOf(pg.kv, pg.tokens, pg.layers) };
                 n += 1;
                 continue;
             };
@@ -153,17 +164,12 @@ fn parts(seq: *prompt.Seq, d: ?*Draft, at: usize, out: *[max_parts]W.Part, of: *
     return out[0..n];
 }
 
-/// Whether `.rows` passes over piece `pi`: the DeltaNet conv windows and states and the n-gram tail.
-fn notRows(pi: u8) bool {
-    return pi < 2 or pi == 6;
-}
-
 /// The parts to (`save`, `rows`) or from the buffer at `base` on `stream`; `.rows`: the ones it takes, at kept offsets.
 fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize, way: Way) !void {
     var store: [max_parts]W.Part = undefined;
     var of: [max_parts]u8 = undefined;
     const ps = try parts(seq, d, at, &store, &of);
-    std.debug.assert(W.total(ps) == bytesOf(at, d != null, seq.heads, extraOf(seq)));
+    std.debug.assert(W.total(ps) == bytesFor(seq.kv, at, d != null, seq.heads, extraOf(seq)));
     const ids: []const u32 = if (seq.paged) |*pg| pg.ids else &.{};
     const c: Copy = .{ .s = stream, .out = way != .restore };
     if (way != .rows) return W.each(ps, ids, .{ .base = base }, c, Copy.run);
@@ -172,6 +178,11 @@ fn move(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, base: u64, at: usize,
         if (!notRows(pi)) try W.each((&p)[0..1], ids, .{ .base = base + off }, c, Copy.run);
         off += p.len;
     }
+}
+
+/// Whether `.rows` passes over piece `pi`: the DeltaNet conv windows and states and the n-gram tail.
+fn notRows(pi: u8) bool {
+    return pi < 2 or pi == 6;
 }
 
 /// The walk's hook: `out` copies live to kept (save, rows), else kept to live (restore).
@@ -191,7 +202,7 @@ pub fn save(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Str
     const snap = try gpa.create(Snap);
     errdefer gpa.destroy(snap);
     const x = extraOf(seq);
-    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesOf(at, d != null, seq.heads, x)), .at = at, .history = seq.history, .head = d != null, .heads = seq.heads, .extra = x };
+    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesFor(seq.kv, at, d != null, seq.heads, x)), .at = at, .history = seq.history, .head = d != null, .heads = seq.heads, .kv = seq.kv, .extra = x };
     errdefer snap.buf.free();
     errdefer cuda.completion.drain(driver, stream, "a failed snapshot save did not drain");
     try move(stream, seq, d, snap.buf.ptr, at, .save);
@@ -200,10 +211,10 @@ pub fn save(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Str
 }
 
 /// A kept state for position `at` that a pass running past it fills (Hooks.marks); `finish` adds the attention rows.
-pub fn prepare(gpa: std.mem.Allocator, driver: *const cuda.Driver, at: usize, history: [2]i64, head: bool, heads: Heads) !*Snap {
+pub fn prepare(gpa: std.mem.Allocator, driver: *const cuda.Driver, at: usize, history: [2]i64, head: bool, heads: Heads, kv: Kv) !*Snap {
     const snap = try gpa.create(Snap);
     errdefer gpa.destroy(snap);
-    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytes(at, head, heads)), .at = at, .history = history, .head = head, .heads = heads };
+    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesFor(kv, at, head, heads, no_extra)), .at = at, .history = history, .head = head, .heads = heads, .kv = kv };
     return snap;
 }
 
@@ -218,6 +229,7 @@ pub fn finish(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *Snap) !v
 /// `seq` (and the head's cache, with `d`) becomes `snap`'s state; refused before any copy when it cannot hold it.
 pub fn restore(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *const Snap) !void {
     if (snap.at > seq.cap) return error.SequenceTooShort;
+    if (snap.kv != seq.kv) return error.KvFormat;
     if (!snap.heads.eql(seq.heads)) return error.SnapShape;
     if (!std.meta.eql(snap.extra, extraOf(seq))) return error.SnapShape;
     if (d) |h| if (!snap.head or snap.at > h.cap) return error.NoHeadState;
@@ -272,6 +284,31 @@ test "a state of the whole layer restores into no sequence of half the heads, an
         // refused before any copy: no driver call is made
         try std.testing.expectError(error.SnapShape, restore(stream, &seq, null, &kept));
         try std.testing.expectEqual(@as(usize, 0), seq.fed);
+    }
+}
+
+test "an fp8 state's bytes: the DeltaNet's and the n-gram tail as in bf16, then 1,056 + 256 bytes a layer and token" {
+    const per_layer = 1056 + 128 * 2;
+    try std.testing.expectEqual(@as(usize, 12 * per_layer), bytesFor(.fp8, 1, false, .full, no_extra) - bytesFor(.fp8, 0, false, .full, no_extra));
+    try std.testing.expectEqual(@as(usize, 12 * (4 * per_layer + 128 * 2)), bytesFor(.fp8, 4, false, .full, no_extra) - bytesFor(.fp8, 0, false, .full, no_extra));
+    // 12 layers' caches as fp8 rows and the draft head's as bf16 rows
+    try std.testing.expectEqual(@as(usize, 12 * per_layer + 2048 + 256), bytesFor(.fp8, 1, true, .full, no_extra) - bytesFor(.fp8, 0, true, .full, no_extra));
+    try std.testing.expectEqual(bytes(0, false, .full), bytesFor(.fp8, 0, false, .full, no_extra));
+    for ([_]usize{ 1, 4, 513, 262144 }) |at| {
+        try std.testing.expectEqual(bytes(at, true, .full), bytesFor(.bf16, at, true, .full, no_extra));
+        // a state at `at` tokens is smaller by (2,048 - 1,056) bytes a token of each layer; the head stays bf16
+        try std.testing.expectEqual(at * 12 * (2048 - 1056), bytes(at, true, .full) - bytesFor(.fp8, at, true, .full, no_extra));
+    }
+}
+
+test "a piece list moves exactly a state's bytes in either format" {
+    for ([_]Kv{ .bf16, .fp8 }) |format| {
+        for ([_]usize{ 0, 3, 4, 1000 }) |at| {
+            const o = orderFor(format, at, false, .full, format, no_extra);
+            var n: usize = 0;
+            for (o.p[0..o.len]) |p| n += p.layers * p.n;
+            try std.testing.expectEqual(bytesFor(format, at, false, .full, no_extra), n);
+        }
     }
 }
 

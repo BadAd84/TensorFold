@@ -105,7 +105,7 @@ const Fixture = struct {
 
 test "loop snapshot: no extra slots keep the stock pieces and bytes (T=1 and no adapter unchanged)" {
     for ([_]usize{ 0, 1, 4, 37, 8192 }) |n| for ([_]bool{ false, true }) |head| for ([_]Heads{ .full, .half }) |h| {
-        try std.testing.expectEqual(snap.bytes(n, head, h), snap.bytesOf(n, head, h, snap.no_extra));
+        try std.testing.expectEqual(snap.bytesFor(.bf16, n, head, h, snap.no_extra), snap.bytesFor(.bf16, n, head, h, snap.no_extra));
         const a = snap.order(n, head, h);
         const b = snap.orderOf(n, head, h, snap.no_extra);
         try std.testing.expectEqual(a.len, b.len);
@@ -118,11 +118,11 @@ test "loop snapshot: each extra slot adds a layer's conv window and state, or it
         const h: Heads = .full;
         const attn = n * (2 * h.kvRow() + wt.index_dim * 2) + n / wt.index_ratio * wt.index_dim * 2;
         const more = two_pass[0] * (sizes.convBytes(h) + sizes.stateBytes(h)) + two_pass[1] * attn;
-        try std.testing.expectEqual(snap.bytes(n, head, h) + more, snap.bytesOf(n, head, h, two_pass));
+        try std.testing.expectEqual(snap.bytesFor(.bf16, n, head, h, snap.no_extra) + more, snap.bytesFor(.bf16, n, head, h, two_pass));
         const o = snap.orderOf(n, head, h, two_pass);
         var sum: usize = 0;
         for (o.p[0..o.len]) |p| sum += p.layers * p.n;
-        try std.testing.expectEqual(snap.bytesOf(n, head, h, two_pass), sum);
+        try std.testing.expectEqual(snap.bytesFor(.bf16, n, head, h, two_pass), sum);
     };
 }
 
@@ -137,7 +137,7 @@ test "loop snapshot: save then restore brings back every extra pass's states and
     const kept = try snap.save(gpa, &d, stream, &seq, null);
     defer snap.drop(gpa, stream, kept);
     try std.testing.expectEqual(two_pass, kept.extra);
-    try std.testing.expectEqual(snap.bytesOf(at, false, heads, two_pass), kept.buf.len);
+    try std.testing.expectEqual(snap.bytesFor(.bf16, at, false, heads, two_pass), kept.buf.len);
     // one copy a layer of each piece and the tail
     const lin = wt.linear_n + two_pass[0];
     const att = wt.attn_n + two_pass[1];
@@ -195,7 +195,7 @@ test "loop snapshot: a kept state made for the model's own slots finishes into n
     var src: Fixture = .{ .gpa = gpa };
     defer src.deinit();
     var seq = try src.init(&d, two_pass, 5);
-    const p = try snap.prepare(gpa, &d, at, seq.history, false, heads);
+    const p = try snap.prepare(gpa, &d, at, seq.history, false, heads, .bf16);
     defer snap.drop(gpa, stream, p);
     Host.copies = 0;
     try std.testing.expectError(error.SnapShape, snap.finish(stream, &seq, null, p));

@@ -87,6 +87,7 @@ var queue: cuda.Stream = undefined;
 fn engine(d: *cuda.Driver) E {
     var e: E = undefined;
     e.driver = d;
+    e.kv = .bf16;
     queue = .{ .d = d, .handle = Device.stream };
     e.stream = &queue;
     e.eos = 0;

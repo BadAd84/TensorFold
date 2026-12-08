@@ -36,6 +36,8 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     if (@import("cuda_round_graph.zig").enabled() and try @import("cuda_dense_split.zig").appliesDir(gpa, io, dir, o.tp)) return error.DecodeGraphWithDenseSplit;
     if (o.slide and (mode != .affine or o.tp != 1)) return error.UnsupportedLearningFormat;
     if (o.slide and captured != null) return error.TrainingOnCapturedGlue;
+    // --kv-cache fp8 (cuda_kv.zig) runs on one rank's own glue; pages then hold fp8 rows (cuda_pages.zig)
+    if (o.kv8 and (o.tp != 1 or captured != null or o.slide)) return error.Fp8KvUnsupported;
     const page_tokens = try @import("cuda_kv_lanes.zig").paging();
     if (page_tokens > 0 and (o.tp != 1 or o.slide or captured != null)) return error.FlashNextPagesUnsupported;
     // pending DeltaNet rows run on one GPU only: TF_FLASHNEXT_KEEP_LATE=1 with tensor parallel is refused
@@ -77,6 +79,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     };
     own.engine = try prompt.Engine.initRank(gpa, io, driver, &own.stream, dir, o.tp, o.rank);
     errdefer own.engine.deinit();
+    own.engine.kv = if (o.kv8) .fp8 else .bf16;
     own.engine.chunk = chunk;
     if (own.ranks) |r| {
         r.engine = own.engine;
@@ -87,7 +90,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     if (e.chunk != e.busy_chunk) std.log.info("flashnext: prompt passes of {d} rows, {d} while another stream decodes", .{ e.chunk, e.busy_chunk });
     if (o.vision) |limits| {
         if (own.set != null) return error.VisionCapturedSetUnsupported;
-        own.vision = try images.Vision.load(gpa, io, driver, own.stream, dir, limits, o.rank, own.glue.f.prep_media, own.glue.f.pool_media, own.glue.f.prep_media_paged, own.glue.f.pool_media_paged);
+        own.vision = try images.Vision.load(gpa, io, driver, own.stream, dir, limits, o.rank, own.glue.f.prep_media, own.glue.f.pool_media, own.glue.f.prep_media_paged, own.glue.f.pool_media_paged, own.glue.f.prep_media_kv8, own.glue.f.prep_media_kv8_paged);
         own.engine.image_factory = own.vision;
     }
     errdefer if (own.vision) |v| v.deinit();
@@ -149,18 +152,14 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     own.lanes = .empty;
     own.next = 0;
     if (o.slide) own.lay = try @import("cuda_slide.zig").layoutOf(gpa, io, dir);
-    const own_seq_bytes = try prompt.seqBytesPaged(window, try @import("cuda_pages.zig").pageTest(), own.engine.heads);
-    var stream_bytes = own_seq_bytes + @import("cuda_loop.zig").streamBytes(own.engine.loop, window, own.engine.heads);
-    if (own.head) |h| {
-        stream_bytes += mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads);
-        stream_bytes += @import("cuda_loop_draft.zig").Extra.bytes(own.engine.loop, mtp.Draft.Layout.of(own.engine.heads), mtp.Draft.late());
-    } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads);
-    if (o.vision) |v| stream_bytes += @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").dims * 2 + 16 * o.context;
+    const page_test = try @import("cuda_pages.zig").pageTest();
+    const own_seq_bytes = try seqBytesOf(own.engine.kv, window, page_test, own.engine.heads);
+    const stream_bytes = try streamBytes(own.engine.kv, window, page_test, if (own.head) |h| h.ids.len else null, own.engine.chunk, o.drafts and o.tp == 2, own.engine.heads) + if (o.vision) |v| visionStreamBytes(v, o.context) else 0;
     if (page_tokens > 0) {
         // the lane's head runs at the engine's chunk: its cache on the stream's pages, its buffers in the run
         own.kv.head = if (own.head) |h| .{ .draft_n = h.ids.len, .rows = own.engine.chunk } else null;
         const head_bytes = if (own.head) |h| mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads) else 0;
-        own.kv.layout = @import("cuda_kv_lanes.zig").layout(o.context, page_tokens, own.kv.head, stream_bytes - own_seq_bytes - head_bytes);
+        own.kv.layout = @import("cuda_kv_lanes.zig").layout(own.engine.kv, o.context, page_tokens, own.kv.head, stream_bytes - own_seq_bytes - head_bytes);
     }
     if (own.ranks) |r| try load_cache.finishAfter(.{ r, std.math.maxInt(u64) }, ranks.Session.room) else load_cache.finish();
     // the weights are in: the n-gram table into the page cache behind them, so the first prompt finds its rows in RAM
@@ -207,4 +206,23 @@ pub fn comparison(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, ctx:
     set.deinit();
     std.log.info("flashnext: the captured set at {s} lacks Flash Next's kernels; its own glue runs", .{dir});
     return null;
+}
+
+/// A stream's own sequence at a `window`-token cache in format `kv` (bf16 prices the page diagnostic's arena too).
+pub fn seqBytesOf(kv: prompt.kv_format.Kv, window: usize, page_tokens: usize, h: @import("cuda_heads.zig").Heads) !usize {
+    return if (kv == .bf16) try prompt.seqBytesPaged(window, page_tokens, h) else prompt.seqBytesFor(kv, window, h);
+}
+
+/// Device bytes each admitted stream allocates at a `window`-token cache: its sequence, the head's cache and any pages.
+pub fn streamBytes(kv: prompt.kv_format.Kv, window: usize, page_tokens: usize, head_ids: ?usize, chunk: usize, tp_head: bool, h: @import("cuda_heads.zig").Heads) !usize {
+    var n = try seqBytesOf(kv, window, page_tokens, h);
+    if (head_ids) |ids| {
+        n += mtp.Draft.bytes(window, ids, chunk, h);
+    } else if (tp_head) n += mtp.Draft.bytes(window, 1, chunk, h);
+    return n;
+}
+
+/// A stream's image rows: the features it holds and 16 bytes of each context position's row bookkeeping.
+fn visionStreamBytes(v: anytype, context: usize) usize {
+    return @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").dims * 2 + 16 * context;
 }

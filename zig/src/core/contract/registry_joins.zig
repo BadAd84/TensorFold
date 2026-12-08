@@ -191,6 +191,7 @@ pub const landed_cuda = registry.cuda ++ @import("muse_cuda_records.zig").cuda +
     @import("proposal_sampling_records.zig").records ++
     @import("flashnext_pages_pending.zig").records ++
     @import("flashnext_heads_records.zig").records ++
+    @import("flashnext_kv8_pending.zig").records ++
     @import("glm_f32w_pending.zig").records ++
     @import("penalty_sampling_records.zig").records ++
     registry.repetition_sampling.records ++

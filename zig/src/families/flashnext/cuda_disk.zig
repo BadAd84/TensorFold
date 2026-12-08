@@ -66,6 +66,11 @@ pub fn View(comptime F: type) type {
             return .{ .history = st.history, .at = st.at, .head = @intFromBool(st.head) };
         }
 
+        /// The kept image's parts are the bf16 rows of snap.shape: an fp8 state cannot go through them.
+        pub fn copyable(st: *const State) !void {
+            if (st.kv != .bf16) return error.Fp8KvUnsupported;
+        }
+
         /// A state read back stands where it was kept, with the head's rows as kept: else it restores nowhere.
         pub fn setWords(st: *State, w: Words) !void {
             if (w.at != st.at or w.head != @intFromBool(st.head)) return error.KeptWordsDiffer;

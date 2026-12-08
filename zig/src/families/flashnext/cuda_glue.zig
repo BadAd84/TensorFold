@@ -66,6 +66,14 @@ const Fns = struct {
     chunks_one: cuda.Function,
     fused: cuda.Function,
     merge: cuda.Function,
+    prep_kv8: cuda.Function, // --kv-cache fp8 (cuda_kv.zig): the same launches over e4m3 rows
+    prep_media_kv8: cuda.Function,
+    chunks_kv8: cuda.Function,
+    fused_kv8: cuda.Function,
+    prep_kv8_paged: cuda.Function, // the fp8 launches through a stream's page table (TF_FLASHNEXT_KV_PAGES)
+    prep_media_kv8_paged: cuda.Function,
+    chunks_kv8_paged: cuda.Function,
+    fused_kv8_paged: cuda.Function,
     /// The cache entries through a page table (TF_FLASHNEXT_KV_PAGES).
     prep_paged: cuda.Function,
     prep_media_paged: cuda.Function,
@@ -162,6 +170,14 @@ pub const Glue = struct {
             .chunks_one = try g.attn.function("fn_attn_chunks_one"),
             .fused = try g.attn.function("fn_attn_fused"),
             .merge = try g.attn.function("fn_attn_merge"),
+            .prep_kv8 = try g.attn.function("fn_attn_prep_kv8"),
+            .prep_media_kv8 = try g.attn.function("fn_attn_prep_media_kv8"),
+            .chunks_kv8 = try g.attn.function("fn_attn_chunks_kv8"),
+            .fused_kv8 = try g.attn.function("fn_attn_fused_kv8"),
+            .prep_kv8_paged = try g.attn.function("fn_attn_prep_kv8_paged"),
+            .prep_media_kv8_paged = try g.attn.function("fn_attn_prep_media_kv8_paged"),
+            .chunks_kv8_paged = try g.attn.function("fn_attn_chunks_kv8_paged"),
+            .fused_kv8_paged = try g.attn.function("fn_attn_fused_kv8_paged"),
             .prep_paged = try g.attn.function("fn_attn_prep_paged"),
             .prep_media_paged = try g.attn.function("fn_attn_prep_media_paged"),
             .pool_paged = try g.attn.function("fn_qsa_pool_paged"),
@@ -180,6 +196,10 @@ pub const Glue = struct {
         try g.f.chunks_ahead.allowDynamicShared(chunkSmem(2));
         try g.f.chunks_one.allowDynamicShared(oneSmem());
         try g.f.fused.allowDynamicShared(oneSmem());
+        try g.f.chunks_kv8.allowDynamicShared(oneSmem());
+        try g.f.fused_kv8.allowDynamicShared(oneSmem());
+        try g.f.chunks_kv8_paged.allowDynamicShared(oneSmem());
+        try g.f.fused_kv8_paged.allowDynamicShared(oneSmem());
         try g.f.chunks_ahead_paged.allowDynamicShared(chunkSmem(2));
         try g.f.chunks_lanes.allowDynamicShared(chunkSmem(2));
         try g.f.chunks_one_paged.allowDynamicShared(oneSmem());
@@ -239,47 +259,73 @@ pub const Glue = struct {
         try go(g.f.gate, s, .{ rows, q_heads, 1 }, tile_head_dim, 0, &a);
     }
 
-    /// Text positions, a bf16 cache: the layer's heads `h` and the whole indexer normed, roped and stored.
-    pub fn attnPrep(g: *const Glue, s: cuda.Stream, proj: u64, pos: u64, q_scale: u64, k_scale: u64, i_scale: u64, inv: u64, q: u64, kc: u64, vc: u64, iq: u64, ikc: u64, eps: f32, rows: usize, h: Heads, pg: Pg) !void {
+    /// The prep arguments, everything but the page table the paged form appends: the layer normed, roped and stored.
+    fn attnPrepOn(f: cuda.Function, s: cuda.Stream, proj: u64, pos: u64, q_scale: u64, k_scale: u64, i_scale: u64, inv: u64, q: u64, kc: u64, vc: u64, iq: u64, ikc: u64, eps: f32, rows: usize, h: Heads, pg: Pg) !void {
         if (wt.head_dim != tile_head_dim) return error.RowShape;
         var a: cuda.Args = .{};
         ptrs(&a, &.{ proj, pos, q_scale, k_scale, i_scale, inv, q, kc, vc, iq, ikc });
         a.add(eps);
         ints(&a, &.{ h.projN(), h.q, h.kv, wt.index_heads, wt.index_dim, wt.half });
         if (pg.pt != 0) a.add(pg);
-        const f = if (pg.pt != 0) g.f.prep_paged else g.f.prep;
         try go(f, s, .{ rows, h.q + h.kv + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
+    }
+
+    /// Text positions, a bf16 cache: the layer's heads `h` and the whole indexer normed, roped and stored.
+    pub fn attnPrep(g: *const Glue, s: cuda.Stream, proj: u64, pos: u64, q_scale: u64, k_scale: u64, i_scale: u64, inv: u64, q: u64, kc: u64, vc: u64, iq: u64, ikc: u64, eps: f32, rows: usize, h: Heads, pg: Pg) !void {
+        return attnPrepOn(if (pg.pt != 0) g.f.prep_paged else g.f.prep, s, proj, pos, q_scale, k_scale, i_scale, inv, q, kc, vc, iq, ikc, eps, rows, h, pg);
+    }
+
+    /// attnPrep into fp8 caches (cuda_kv.zig): each KV head's key and value row quantized with a power-of-two scale.
+    pub fn attnPrepKv8(g: *const Glue, s: cuda.Stream, proj: u64, pos: u64, q_scale: u64, k_scale: u64, i_scale: u64, inv: u64, q: u64, kc: u64, vc: u64, iq: u64, ikc: u64, eps: f32, rows: usize, h: Heads, pg: Pg) !void {
+        return attnPrepOn(if (pg.pt != 0) g.f.prep_kv8_paged else g.f.prep_kv8, s, proj, pos, q_scale, k_scale, i_scale, inv, q, kc, vc, iq, ikc, eps, rows, h, pg);
+    }
+
+    /// The chunked attention arguments: `f` the kernel, `smem` its dynamic shared bytes, `pg` the paged form's table.
+    fn attnChunksOn(f: cuda.Function, smem: usize, s: cuda.Stream, q: u64, kc: u64, vc: u64, pos: u64, po: u64, pm: u64, pl: u64, ids: u64, nk: u64, sparse: u64, rows: usize, h: Heads, chunks: usize, qsa: bool, pg: Pg) !void {
+        const group = h.q / h.kv;
+        if (group > tile_heads) return error.RowShape;
+        var a: cuda.Args = .{};
+        ptrs(&a, &.{ q, kc, vc, pos, po, pm, pl, ids, nk, sparse });
+        ints(&a, &.{ h.q, h.kv, group, 512, if (qsa) wt.nch else wt.dense_nch });
+        a.add(@as(f32, 0.0625));
+        ints(&a, &.{ wt.index_idw, @intFromBool(qsa) });
+        if (pg.pt != 0) a.add(pg);
+        try go(f, s, .{ rows, h.kv, chunks }, 128, @intCast(smem), &a);
     }
 
     /// Attention over 512-key chunks; `qsa` the sparse form (NCH 5, rows' key lists), else dense (NCH 3).
     pub fn attnChunks(g: *const Glue, s: cuda.Stream, q: u64, kc: u64, vc: u64, pos: u64, po: u64, pm: u64, pl: u64, ids: u64, nk: u64, sparse: u64, rows: usize, h: Heads, chunks: usize, qsa: bool, pg: Pg) !void {
-        const kv: usize = h.kv;
-        const group = h.q / kv;
+        const ahead = rows <= ahead_rows;
+        const f = if (pg.pt != 0) (if (ahead) g.f.chunks_ahead_paged else g.f.chunks_one_paged) else (if (ahead) g.f.chunks_ahead else g.f.chunks_one);
+        return attnChunksOn(f, if (ahead) chunkSmem(2) else oneSmem(), s, q, kc, vc, pos, po, pm, pl, ids, nk, sparse, rows, h, chunks, qsa, pg);
+    }
+
+    /// attnChunks over fp8 caches: one buffer a tile whatever the rows (the codes are widened as they are staged).
+    pub fn attnChunksKv8(g: *const Glue, s: cuda.Stream, q: u64, kc: u64, vc: u64, pos: u64, po: u64, pm: u64, pl: u64, ids: u64, nk: u64, sparse: u64, rows: usize, h: Heads, chunks: usize, qsa: bool, pg: Pg) !void {
+        return attnChunksOn(if (pg.pt != 0) g.f.chunks_kv8_paged else g.f.chunks_kv8, oneSmem(), s, q, kc, vc, pos, po, pm, pl, ids, nk, sparse, rows, h, chunks, qsa, pg);
+    }
+
+    /// The fused attention arguments: `f` the kernel, `pg` the paged form's table (fused has no ahead form).
+    fn attnFusedOn(f: cuda.Function, s: cuda.Stream, q: u64, kc: u64, vc: u64, pos: u64, out: u64, ids: u64, nk: u64, sparse: u64, rows: usize, h: Heads, pg: Pg) !void {
+        const group = h.q / h.kv;
         if (group > tile_heads) return error.RowShape;
         var a: cuda.Args = .{};
-        ptrs(&a, &.{ q, kc, vc, pos, po, pm, pl, ids, nk, sparse });
-        ints(&a, &.{ h.q, kv, group, 512, if (qsa) wt.nch else wt.dense_nch });
+        ptrs(&a, &.{ q, kc, vc, pos, out, ids, nk, sparse });
+        ints(&a, &.{ h.q, h.kv, group, 512 });
         a.add(@as(f32, 0.0625));
-        ints(&a, &.{ wt.index_idw, @intFromBool(qsa) });
+        ints(&a, &.{ wt.index_idw, 1 });
         if (pg.pt != 0) a.add(pg);
-        const ahead = rows <= ahead_rows;
-        const f = if (ahead) g.f.chunks_ahead else g.f.chunks_one;
-        const paged = if (ahead) g.f.chunks_ahead_paged else g.f.chunks_one_paged;
-        try go(if (pg.pt != 0) paged else f, s, .{ rows, kv, chunks }, 128, if (ahead) chunkSmem(2) else oneSmem(), &a);
+        try go(f, s, .{ rows, h.kv, 1 }, 128, oneSmem(), &a);
     }
 
     /// Prompt rows' attention with every chunk merged in the program (fn_attn_fused): out bf16, attnChunks then
     pub fn attnFused(g: *const Glue, s: cuda.Stream, q: u64, kc: u64, vc: u64, pos: u64, out: u64, ids: u64, nk: u64, sparse: u64, rows: usize, h: Heads, pg: Pg) !void {
-        const kv: usize = h.kv;
-        const group = h.q / kv;
-        if (group > tile_heads) return error.RowShape;
-        var a: cuda.Args = .{};
-        ptrs(&a, &.{ q, kc, vc, pos, out, ids, nk, sparse });
-        ints(&a, &.{ h.q, kv, group, 512 });
-        a.add(@as(f32, 0.0625));
-        ints(&a, &.{ wt.index_idw, 1 });
-        if (pg.pt != 0) a.add(pg);
-        try go(if (pg.pt != 0) g.f.fused_paged else g.f.fused, s, .{ rows, kv, 1 }, 128, oneSmem(), &a);
+        return attnFusedOn(if (pg.pt != 0) g.f.fused_paged else g.f.fused, s, q, kc, vc, pos, out, ids, nk, sparse, rows, h, pg);
+    }
+
+    /// attnFused over fp8 caches.
+    pub fn attnFusedKv8(g: *const Glue, s: cuda.Stream, q: u64, kc: u64, vc: u64, pos: u64, out: u64, ids: u64, nk: u64, sparse: u64, rows: usize, h: Heads, pg: Pg) !void {
+        return attnFusedOn(if (pg.pt != 0) g.f.fused_kv8_paged else g.f.fused_kv8, s, q, kc, vc, pos, out, ids, nk, sparse, rows, h, pg);
     }
 
     pub fn attnMerge(g: *const Glue, s: cuda.Stream, po: u64, pm: u64, pl: u64, pos: u64, out: u64, nk: u64, sparse: u64, rows: usize, h: Heads, qsa: bool) !void {

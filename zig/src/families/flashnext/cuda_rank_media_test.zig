@@ -113,6 +113,7 @@ test "a leader whose peer leaves after the image broadcast is enqueued drains be
     var d = Fake.driver();
     var stream: cuda.Stream = .{ .d = &d, .handle = null };
     var engine: prompt.Engine = undefined;
+    engine.kv = .bf16;
     engine.driver = &d;
     engine.stream = &stream;
     engine.carve = null;
@@ -135,6 +136,7 @@ test "a follower whose image broadcast fails after it is enqueued keeps the feat
     var d = Fake.driver();
     var stream: cuda.Stream = .{ .d = &d, .handle = null };
     var engine: prompt.Engine = undefined;
+    engine.kv = .bf16;
     engine.driver = &d;
     engine.stream = &stream;
     engine.carve = null;

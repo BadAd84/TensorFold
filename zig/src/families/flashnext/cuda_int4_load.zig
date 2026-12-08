@@ -110,7 +110,7 @@ pub fn head(a: std.mem.Allocator, d: *const cuda.Driver, store: *wt.Store) !wt.Q
     const scales = try a.alloc(u16, int4.scalesOf(sl.n, sl.k));
     defer a.free(scales);
     try int4.packScales(src, sl, scales);
-    const wb = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(words));
+    var wb = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(words));
     errdefer wb.free();
     const sb = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(scales));
     var p = wt.Q4.empty(d);
@@ -137,4 +137,3 @@ pub fn headRows(a: std.mem.Allocator, store: *wt.Store, ids: []const u32) ![]u8 
     };
     return out;
 }
-

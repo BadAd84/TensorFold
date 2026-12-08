@@ -101,7 +101,7 @@ test "paged snapshots: save and restore keep contiguous order across partial shu
         while (r < count) : (i += 1) {
             const take = @min(per, count - r);
             try std.testing.expectEqual(p.rowAt(layer, part, r), saved[i][1]);
-            try std.testing.expectEqual(take * pages.rowBytes(part), saved[i][2]);
+            try std.testing.expectEqual(take * pages.rowBytes(.bf16, part), saved[i][2]);
             r += take;
         }
     };
@@ -177,7 +177,7 @@ test "paged snapshots: the pooled MTP head occupies the thirteenth layer with th
         while (row < count) : (i += 1) {
             const take = @min(per, count - row);
             try std.testing.expectEqual(p.rowAt(wt.attn_n, part, row), saved[i][1]);
-            try std.testing.expectEqual(take * pages.rowBytes(part), saved[i][2]);
+            try std.testing.expectEqual(take * pages.rowBytes(.bf16, part), saved[i][2]);
             row += take;
         }
     }
@@ -216,7 +216,7 @@ test "paged snapshots: .rows copies save's attention rows at their kept offsets,
         const saved = Fake.copies;
         const n = Fake.n;
         Fake.n = 0;
-        const filled = try snap.prepare(std.testing.allocator, &d, s.fed, s.history, false, .full);
+        const filled = try snap.prepare(std.testing.allocator, &d, s.fed, s.history, false, .full, .bf16);
         defer snap.drop(std.testing.allocator, stream, filled);
         try snap.finish(stream, &s, null, filled);
         // both buffers sit at the fake's one address: each copy .rows makes is save's, in save's order

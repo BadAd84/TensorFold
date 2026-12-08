@@ -36,6 +36,7 @@ fn run(comptime Cuda: type, comptime open: anytype, comptime drop: anytype, draf
     var stream: cuda.Stream = .{ .d = &driver, .handle = null };
     const f: cuda.Function = .{ .d = &driver, .handle = null };
     var engine: prompt.Engine = undefined;
+    engine.kv = .bf16;
     engine.gpa = a;
     engine.driver = &driver;
     engine.stream = &stream;
@@ -139,6 +140,7 @@ fn release(comptime Cuda: type, comptime open: anytype) !void {
     driver.api.cuCtxSynchronize = Wait.context;
     var stream: cuda.Stream = .{ .d = &driver, .handle = null };
     var engine: prompt.Engine = undefined;
+    engine.kv = .bf16;
     engine.gpa = a;
     engine.driver = &driver;
     engine.stream = &stream;

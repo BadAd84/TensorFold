@@ -3,8 +3,8 @@
 // glue.py and attention.py's arithmetic and bf16 rounding points; the attention dots on mma tiles, K ascending.
 
 #include <cuda_bf16.h>
-#include <math.h>
-#include <stdint.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 
 #include "common/glue_math.cuh"
 #include "common/qmm_frag.cuh"
@@ -37,7 +37,11 @@ __device__ __forceinline__ int partner(int d, int half) {
     return d < half ? d + half : (d < 2 * half ? d - half : d);
 }
 
+__device__ __forceinline__ void kv8_store(unsigned char* KC, unsigned char* VC, long long slot, float k, float v, float* scratch);
+template <bool PAGED> __device__ __forceinline__ void stage_kv8_tile(const unsigned char* kc, const unsigned char* vc, __nv_bfloat16 (*tiles)[HD + 8], const int* key_ids, const long long* key_page, const int* key_slot, int hk, int nkv, int pass);
 #include "flashnext_pages.cuh"
+template <bool PAGED> __device__ __forceinline__ void kv8_store_row(unsigned char* KC, unsigned char* VC, const Pg& pg, int pos, int nkv, int kvh, float k, float v, float* scratch);
+__device__ __forceinline__ int kv8_page_slot(const Pg& pg, int pos, int nkv, int kvh, long long& page);
 
 }  // namespace fn_attn
 
@@ -50,7 +54,7 @@ __device__ __forceinline__ int media_pos(int pos, int d, int half, const int* ro
 }
 
 // glue._attn_prep (text positions, bf16 cache), program (row, head): heads normed, rounded, roped, rounded, stored.
-template <bool PAGED>
+template <bool PAGED, bool KV8 = false>
 __device__ __forceinline__ void fn_attn_prep_body(const __nv_bfloat16* __restrict__ P, const int* __restrict__ POS0,
                                                                const float* __restrict__ QW, const float* __restrict__ KW,
                                                                const float* __restrict__ IW, const float* __restrict__ INV,
@@ -84,9 +88,12 @@ __device__ __forceinline__ void fn_attn_prep_body(const __nv_bfloat16* __restric
         Q[(static_cast<long long>(r) * NQ + head) * HD + d] = out;
     } else if (!index) {
         const long long slot = static_cast<long long>(pos) * NKV + head - NQ;
-        const long long at = PAGED ? page_row(pg, pos, pg.ptok, NKV * HD) + (head - NQ) * HD : slot * HD;
-        KC[at + d] = out;
-        VC[at + d] = P[row + NQ * 2 * HD + NKV * HD + (head - NQ) * HD + d];
+        const __nv_bfloat16 v = P[row + NQ * 2 * HD + NKV * HD + (head - NQ) * HD + d];
+        if constexpr (KV8) kv8_store_row<PAGED>(reinterpret_cast<unsigned char*>(KC), reinterpret_cast<unsigned char*>(VC), pg, pos, NKV, head - NQ, bf(out), bf(v), scratch);
+        else {
+            const long long at = PAGED ? page_row(pg, pos, pg.ptok, NKV * HD) + (head - NQ) * HD : slot * HD;
+            KC[at + d] = out; VC[at + d] = v;
+        }
     } else {
         IQ[(static_cast<long long>(r) * NI + head - NQ - NKV) * IHD + d] = out;
     }
@@ -240,8 +247,8 @@ extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores(const __nv_bfloa
     }
 }
 
-// A row, KV head and chunk: stage its key addresses once a tile, then retain the online softmax and partials.
-template <int NB, bool ONE = false, bool FUSE = false, bool PAGED = false>
+// A row, KV head and chunk: stage its key addresses once a tile; KV8 stages fp8 rows widened in place.
+template <int NB, bool ONE = false, bool FUSE = false, bool PAGED = false, bool KV8 = false>
 __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KC,
                                             const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0,
                                             float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
@@ -257,6 +264,8 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
     __shared__ float red_m[4][QR], red_l[4][QR];
     __shared__ int key_ids[NB][TK];
     __shared__ long long key_at[PAGED ? NB : 1][PAGED ? TK : 1];
+    __shared__ int key_slot[KV8 && PAGED ? TK : 1];  // KV8 paged: a key's slot in its page; key_at holds the page's byte start
+    static_assert(!KV8 || ONE, "fp8 rows stage one buffer at a time");
     const int r = blockIdx.x, hk = blockIdx.y, c = blockIdx.z;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     int n = POS0[0] + r + 1;
@@ -292,8 +301,12 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
             qmm_frag::commit();
         }
     };
+    auto stage_kv8 = [&](int pass) {
+        stage_kv8_tile<PAGED>(reinterpret_cast<const unsigned char*>(KC), reinterpret_cast<const unsigned char*>(VC), tiles_kv, &key_ids[0][0], &key_at[0][0], key_slot, hk, HK, pass); qmm_frag::commit();  // the queries' copies ride the first commit, then an empty one
+    };
     // ONE: the keys (pass 0) or the values (pass 1) of the tile whose ids are in key_ids[0], into the one buffer
     auto load_one = [&](int pass) {
+        if constexpr (KV8) return stage_kv8(pass);
         const __nv_bfloat16* src = pass == 0 ? KC : VC;
         for (int e = threadIdx.x; e < TK * HD / 8; e += blockDim.x) {
             const int k = e / (HD / 8), v = e % (HD / 8), key = key_ids[0][k];
@@ -316,7 +329,8 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
                 const int ki = start + t0 + threadIdx.x;
                 const int key = ki < n ? (sparse ? IDS[static_cast<long long>(r) * IDW + ki] : ki) : -1;
                 key_ids[0][threadIdx.x] = key;
-                if constexpr (PAGED) key_at[0][threadIdx.x] = page_row(pg, max(key, 0), pg.ptok, static_cast<long long>(HK) * HD) + hk * HD;
+                if constexpr (PAGED && KV8) key_slot[threadIdx.x] = kv8_page_slot(pg, max(key, 0), HK, hk, key_at[0][threadIdx.x]);
+                else if constexpr (PAGED) key_at[0][threadIdx.x] = page_row(pg, max(key, 0), pg.ptok, static_cast<long long>(HK) * HD) + hk * HD;
             }
             __syncthreads();
             load_one(0);
@@ -533,6 +547,7 @@ extern "C" __global__ void __launch_bounds__(128)
                                        pg);
 }
 
+
 // attention._merge, program (row, head) of HD threads: the head's chunk partials merged in chunk order, o / l.
 __device__ __forceinline__ void fn_attn_merge_body(const float* __restrict__ PO, const float* __restrict__ PM,
                                                    const float* __restrict__ PL, const int* __restrict__ POS0,
@@ -582,3 +597,4 @@ extern "C" __global__ void __launch_bounds__(256)
 }
 
 #include "flashnext_attn_lanes.cuh"
+#include "flashnext_kv8.cuh"

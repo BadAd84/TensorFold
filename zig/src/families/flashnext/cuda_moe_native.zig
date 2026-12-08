@@ -73,8 +73,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
         const pgu = prompt and k4.pgu_ready and cuda.int4.gateUpPromptFits(q.ex, s.mixed, dims, s.moe_act);
         const tile: usize = if (pgu) cuda.int4.prompt_tile else cuda.int4.plan_tile;
         try self.k.router.route(self.stream, picks, pairs, e, tile, plan);
-        if (pgu) try cuda.int4.gateUpPrompt(k4, self.stream, s.mixed, dims, q.ex, plan, s.slots, e, s.moe_act, n, skip)
-        else try cuda.int4.gateUp(k4, self.stream, s.mixed, dims, q.ex, plan, s.slots, e, s.moe_act, n, skip, tile);
+        if (pgu) try cuda.int4.gateUpPrompt(k4, self.stream, s.mixed, dims, q.ex, plan, s.slots, e, s.moe_act, n, skip) else try cuda.int4.gateUp(k4, self.stream, s.mixed, dims, q.ex, plan, s.slots, e, s.moe_act, n, skip, tile);
         if (prompt) {
             if (!pgu) try self.k.router.route(self.stream, picks, pairs, e, cuda.int4.prompt_tile, plan);
             try cuda.int4.downPrompt(k4, self.stream, s.moe_act, q.ex.width, q.ex, plan, s.slots, e, s.y, true, n, skip);
