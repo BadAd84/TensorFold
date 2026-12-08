@@ -66,9 +66,17 @@ pub fn View(comptime F: type) type {
             return .{ .history = st.history, .at = st.at, .head = @intFromBool(st.head) };
         }
 
-        /// The kept image's parts are the bf16 rows of snap.shape: an fp8 state cannot go through them.
-        pub fn copyable(st: *const State) !void {
-            if (st.kv != .bf16) return error.Fp8KvUnsupported;
+        /// The probe hashes a kept state's rows in whatever format the engine runs: the state's own bytes are the
+        /// image's payload (an fp8 state's are its e4m3 codes, and the hash keys them beside `facts`).
+        pub fn probed(_: *const Target, st: *const State) bool {
+            _ = st;
+            return true;
+        }
+
+        /// A state with a drafter-less, --loop-adapter's extra slots or fp8 rows has no disk image: it stays off
+        /// disk. The image's parts name snap.shape's bf16 rows (`partsOf`), so an fp8 state's rows cannot go through.
+        pub fn whole(c: *const Target, st: *const State) bool {
+            return st.kv == .bf16 and st.head == (c.head != null) and st.rank_id == 0 and st.heads.eql(.full) and std.meta.eql(st.extra, snap.no_extra);
         }
 
         /// A state read back stands where it was kept, with the head's rows as kept: else it restores nowhere.
@@ -96,12 +104,6 @@ pub fn View(comptime F: type) type {
             errdefer c.gpa.destroy(st);
             st.* = .{ .buf = try cuda.DeviceBuffer.alloc(c.engine.driver, snap.bytes(at, head, .full)), .at = at, .history = .{ 0, 0 }, .head = head };
             return st;
-        }
-
-        /// A state from a stream that did not draft lacks the head's rows this server's parts name: it stays off disk.
-        pub fn whole(c: *const Target, st: *const State) bool {
-            // a state with --loop-adapter's extra slots has no disk image (partsOf names the model's own layers)
-            return st.head == (c.head != null) and st.rank_id == 0 and st.heads.eql(.full) and std.meta.eql(st.extra, snap.no_extra);
         }
 
         /// What else the states depend on: whether the MTP head's rows are part of them.
@@ -196,4 +198,34 @@ test "the image's parts are cuda_snap.move's pieces in its order: sizes, offsets
         try std.testing.expectEqual(@as(u64, snap.bytes(at, head, .full)), moved);
         try std.testing.expectEqual(rows.image.imageBytes(parts.items), off);
     };
+}
+
+test "an fp8 state's kept copy takes its own bytes and stays off the disk image; a probe still hashes it" {
+    const F = struct {
+        pub const Cuda = struct { head: ?*u8 = null };
+    };
+    const V = View(F);
+    var t: F.Cuda = .{};
+    // the copy path's byte math: an fp8 state's buffer is its format's (the boot probe copies words + this)
+    for ([_]usize{ 0, 1, 4, 513, 32768 }) |at| {
+        try std.testing.expectEqual(snap.bytes(at, false, .full), snap.bytesFor(.bf16, at, false, .full, snap.no_extra));
+        // 12 attention layers' rows, 992 bytes a token smaller each; the DeltaNet's, the tail and the draft
+        // head's bf16 layer as in bf16 (this port keeps the head's cache bf16, cuda_mtp_draft's kvBytes)
+        try std.testing.expectEqual(at * 12 * (2048 - 1056), snap.bytes(at, false, .full) - snap.bytesFor(.fp8, at, false, .full, snap.no_extra));
+        try std.testing.expectEqual(at * 12 * (2048 - 1056), snap.bytes(at, true, .full) - snap.bytesFor(.fp8, at, true, .full, snap.no_extra));
+    }
+    // an fp8 state has no bf16-shaped disk image (partsOf names snap.shape's rows): it stays off disk
+    var fp8_state: snap.Snap = .{ .buf = undefined, .at = 8, .history = .{ 0, 0 }, .head = false, .kv = .fp8 };
+    try std.testing.expect(!V.whole(&t, &fp8_state));
+    // the boot probe's kept-state copy still runs: its rows hash in the engine's own format
+    try std.testing.expect(V.probed(&t, &fp8_state));
+    var bf16_state: snap.Snap = .{ .buf = undefined, .at = 8, .history = .{ 0, 0 }, .head = false };
+    try std.testing.expect(V.whole(&t, &bf16_state));
+    try std.testing.expect(V.probed(&t, &bf16_state));
+    // a server that drafts keeps only states that carry the head's rows; fp8 rows refuse the image either way
+    var dt: F.Cuda = .{ .head = @ptrCast(&bf16_state) };
+    try std.testing.expect(!V.whole(&dt, &bf16_state));
+    var hs: snap.Snap = .{ .buf = undefined, .at = 8, .history = .{ 0, 0 }, .head = true, .kv = .fp8 };
+    try std.testing.expect(!V.whole(&dt, &hs));
+    try std.testing.expect(V.probed(&dt, &hs));
 }
