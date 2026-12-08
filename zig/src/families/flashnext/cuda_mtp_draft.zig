@@ -8,6 +8,7 @@ const prompt = @import("cuda_prompt.zig");
 const gdn = @import("cuda_gdn.zig");
 const mtp = @import("cuda_mtp.zig");
 const pages = @import("cuda_pages.zig");
+const kvf = @import("cuda_kv.zig");
 
 const dims = wt.dims;
 const streams = wt.streams;
@@ -72,6 +73,8 @@ pub const Draft = struct {
     len: usize = 0,
     drafted: usize = 0,
     cap: usize,
+    /// The format of kc and vc (cuda_kv.zig): the engine's --kv-cache, or bf16 for a pool lane's draft.
+    kv: kvf.Kv = .bf16,
     /// The last pass's rows of main-model streams [rows_cap, wide]: a prompt chunk's, then each window's.
     streams: cuda.DeviceBuffer,
     rows_cap: usize,
@@ -142,8 +145,13 @@ pub const Draft = struct {
 
     /// Device bytes `init(cap, draft_n, rows, h)` allocates: the head's cache at full KV rows, the rest at `h`.
     pub fn bytes(cap: usize, draft_n: usize, rows: usize, h: Heads) usize {
+        return bytesFor(.bf16, cap, draft_n, rows, h);
+    }
+
+    /// bytes with the head's cache in `format` (cuda_kv.zig): an fp8 head layer takes 1,056 bytes a position.
+    pub fn bytesFor(format: kvf.Kv, cap: usize, draft_n: usize, rows: usize, h: Heads) usize {
         const l = Layout.of(h);
-        const head = 2 * sizes.kvBytes(cap, head_heads) + sizes.indexBytes(cap) + sizes.pooledBytes(cap);
+        const head = 2 * sizes.kvBytesFor(format, cap, head_heads) + sizes.indexBytes(cap) + sizes.pooledBytes(cap);
         const log = if (late()) logBytes() else 0;
         return head + @max(rows, l.rows) * wide * 2 + wide * 2 + l.rows * vocab * 2 + draft_n * 2 + bestBytes(l.rows) + l.saved + linear_n * l.state + log;
     }
@@ -179,11 +187,16 @@ pub const Draft = struct {
 
     /// A head cache of `cap` entries; `rows` the widest prompt chunk whose streams it keeps; `h` the model's heads.
     pub fn init(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, cap: usize, draft_n: usize, rows: usize, h: Heads) !Draft {
+        return initFor(.bf16, gpa, driver, stream, cap, draft_n, rows, h);
+    }
+
+    /// init with the head's cache in `format` (cuda_kv.zig): the engine's own --kv-cache.
+    pub fn initFor(format: kvf.Kv, gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, cap: usize, draft_n: usize, rows: usize, h: Heads) !Draft {
         const l: Layout = .of(h);
-        var d: Draft = .{ .gen = @import("cuda_window_graph.zig").nextGen(), .stream = stream, .gpa = gpa, .cap = cap, .rows_cap = @max(rows, l.rows), .kc = undefined, .vc = undefined, .ikc = undefined, .pooled = undefined, .streams = undefined, .out = undefined, .logits = undefined, .dlogits = undefined, .best = undefined, .saved = undefined, .host = undefined, .layout = l };
-        d.kc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytes(cap, head_heads));
+        var d: Draft = .{ .gen = @import("cuda_window_graph.zig").nextGen(), .stream = stream, .gpa = gpa, .cap = cap, .kv = format, .rows_cap = @max(rows, l.rows), .kc = undefined, .vc = undefined, .ikc = undefined, .pooled = undefined, .streams = undefined, .out = undefined, .logits = undefined, .dlogits = undefined, .best = undefined, .saved = undefined, .host = undefined, .layout = l };
+        d.kc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytesFor(format, cap, head_heads));
         errdefer d.kc.free();
-        d.vc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytes(cap, head_heads));
+        d.vc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytesFor(format, cap, head_heads));
         errdefer d.vc.free();
         d.ikc = try cuda.DeviceBuffer.alloc(driver, sizes.indexBytes(cap));
         errdefer d.ikc.free();
@@ -227,13 +240,18 @@ pub const Draft = struct {
 
     /// init's draft whose fixed-size buffers (partsBytes) are zeroed views of `block`; its caches allocated as init's.
     pub fn initParts(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, cap: usize, draft_n: usize, rows: usize, h: Heads, block: cuda.DeviceBuffer) !Draft {
+        return initPartsFor(.bf16, gpa, driver, stream, cap, draft_n, rows, h, block);
+    }
+
+    /// initParts with the head's cache in `format` (cuda_kv.zig): the engine's own --kv-cache.
+    pub fn initPartsFor(format: kvf.Kv, gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, cap: usize, draft_n: usize, rows: usize, h: Heads, block: cuda.DeviceBuffer) !Draft {
         const bytes_in = partsBytes(draft_n, rows, h);
         if (block.len < bytes_in) return error.FlashNextRunTooShort;
         const l: Layout = .of(h);
-        var d: Draft = .{ .gen = @import("cuda_window_graph.zig").nextGen(), .stream = stream, .gpa = gpa, .cap = cap, .rows_cap = @max(rows, l.rows), .kc = undefined, .vc = undefined, .ikc = undefined, .pooled = undefined, .streams = undefined, .out = undefined, .logits = undefined, .dlogits = undefined, .best = undefined, .saved = undefined, .spare = undefined, .host = undefined, .layout = l };
-        d.kc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytes(cap, head_heads));
+        var d: Draft = .{ .gen = @import("cuda_window_graph.zig").nextGen(), .stream = stream, .gpa = gpa, .cap = cap, .kv = format, .rows_cap = @max(rows, l.rows), .kc = undefined, .vc = undefined, .ikc = undefined, .pooled = undefined, .streams = undefined, .out = undefined, .logits = undefined, .dlogits = undefined, .best = undefined, .saved = undefined, .spare = undefined, .host = undefined, .layout = l };
+        d.kc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytesFor(format, cap, head_heads));
         errdefer d.kc.free();
-        d.vc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytes(cap, head_heads));
+        d.vc = try cuda.DeviceBuffer.alloc(driver, sizes.kvBytesFor(format, cap, head_heads));
         errdefer d.vc.free();
         d.ikc = try cuda.DeviceBuffer.alloc(driver, sizes.indexBytes(cap));
         errdefer d.ikc.free();

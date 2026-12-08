@@ -23,7 +23,12 @@ pub fn stateBytes(h: Heads) usize {
 
 /// One attention layer's keys (or values) for `cap` positions of the heads' KV heads.
 pub fn kvBytes(cap: usize, h: Heads) usize {
-    return cap * h.kvRow();
+    return kvBytesFor(.bf16, cap, h);
+}
+
+/// The same in `format` (--kv-cache): an fp8 layer's rows are its e4m3 codes and scales.
+pub fn kvBytesFor(format: kvf.Kv, cap: usize, h: Heads) usize {
+    return cap * format.kvRow(h);
 }
 
 /// One attention layer's indexer keys for `cap` positions: whole on every rank.

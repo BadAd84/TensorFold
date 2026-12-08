@@ -217,8 +217,8 @@ pub fn seqBytesOf(kv: prompt.kv_format.Kv, window: usize, page_tokens: usize, h:
 pub fn streamBytes(kv: prompt.kv_format.Kv, window: usize, page_tokens: usize, head_ids: ?usize, chunk: usize, tp_head: bool, h: @import("cuda_heads.zig").Heads) !usize {
     var n = try seqBytesOf(kv, window, page_tokens, h);
     if (head_ids) |ids| {
-        n += mtp.Draft.bytes(window, ids, chunk, h);
-    } else if (tp_head) n += mtp.Draft.bytes(window, 1, chunk, h);
+        n += if (page_tokens == 0) mtp.Draft.bytesFor(kv, window, ids, chunk, h) else mtp.Draft.bytes(window, ids, chunk, h);
+    } else if (tp_head) n += if (page_tokens == 0) mtp.Draft.bytesFor(kv, window, 1, chunk, h) else mtp.Draft.bytes(window, 1, chunk, h);
     return n;
 }
 

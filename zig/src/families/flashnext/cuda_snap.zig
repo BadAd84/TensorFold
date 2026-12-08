@@ -43,7 +43,7 @@ pub fn extraOf(seq: *const prompt.Seq) Extra {
 /// bytes with the caches (and the head's) in `format`: fp8 takes 1,056 bytes of keys and values a layer and token.
 pub fn bytesFor(format: Kv, at: usize, head: bool, h: Heads, x: Extra) usize {
     const own = (wt.linear_n + x[0]) * (sizes.convBytes(h) + sizes.stateBytes(h)) + (wt.attn_n + x[1]) * attnBytes(format, at, h) + tail_bytes;
-    return own + if (head) attnBytes(.bf16, at, head_heads) else 0;
+    return own + if (head) attnBytes(format, at, head_heads) else 0;
 }
 
 /// One kept state; `head`: it holds the MTP head's cache over the same rows, which a drafting stream needs.
@@ -133,7 +133,7 @@ fn parts(seq: *prompt.Seq, d: ?*Draft, at: usize, out: *[max_parts]W.Part, of: *
     const x = extraOf(seq);
     // the extra passes' caches are contiguous slices only (paging is refused beside the adapter)
     if (x[1] != 0 and seq.paged != null) return error.SnapShape;
-    const o = orderFor(seq.kv, at, d != null, seq.heads, .bf16, x);
+    const o = orderFor(seq.kv, at, d != null, seq.heads, if (d) |h| h.kv else .bf16, x);
     var bufs: [11][]cuda.DeviceBuffer = undefined;
     bufs[0..7].* = .{ seq.conv, seq.state, seq.kc, seq.vc, seq.ikc, seq.pooled, (&seq.tail)[0..1] };
     if (d) |h| bufs[7..11].* = .{ (&h.kc)[0..1], (&h.vc)[0..1], (&h.ikc)[0..1], (&h.pooled)[0..1] };
@@ -291,13 +291,13 @@ test "an fp8 state's bytes: the DeltaNet's and the n-gram tail as in bf16, then 
     const per_layer = 1056 + 128 * 2;
     try std.testing.expectEqual(@as(usize, 12 * per_layer), bytesFor(.fp8, 1, false, .full, no_extra) - bytesFor(.fp8, 0, false, .full, no_extra));
     try std.testing.expectEqual(@as(usize, 12 * (4 * per_layer + 128 * 2)), bytesFor(.fp8, 4, false, .full, no_extra) - bytesFor(.fp8, 0, false, .full, no_extra));
-    // 12 layers' caches as fp8 rows and the draft head's as bf16 rows
-    try std.testing.expectEqual(@as(usize, 12 * per_layer + 2048 + 256), bytesFor(.fp8, 1, true, .full, no_extra) - bytesFor(.fp8, 0, true, .full, no_extra));
+    // all 13 layers' caches (the model's 12 and the draft head's) as fp8 rows: the head rides the engine's format
+    try std.testing.expectEqual(@as(usize, 13 * per_layer), bytesFor(.fp8, 1, true, .full, no_extra) - bytesFor(.fp8, 0, true, .full, no_extra));
     try std.testing.expectEqual(bytes(0, false, .full), bytesFor(.fp8, 0, false, .full, no_extra));
     for ([_]usize{ 1, 4, 513, 262144 }) |at| {
         try std.testing.expectEqual(bytes(at, true, .full), bytesFor(.bf16, at, true, .full, no_extra));
-        // a state at `at` tokens is smaller by (2,048 - 1,056) bytes a token of each layer; the head stays bf16
-        try std.testing.expectEqual(at * 12 * (2048 - 1056), bytes(at, true, .full) - bytesFor(.fp8, at, true, .full, no_extra));
+        // a state at `at` tokens is smaller by (2,048 - 1,056) bytes a token of each of the 13 layers
+        try std.testing.expectEqual(at * 13 * (2048 - 1056), bytes(at, true, .full) - bytesFor(.fp8, at, true, .full, no_extra));
     }
 }
 

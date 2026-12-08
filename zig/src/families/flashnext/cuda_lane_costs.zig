@@ -286,7 +286,7 @@ pub fn Scratch(comptime Tri: type) type {
             const prefix = scratchPrefix(avail);
             var first = try e.newSeq(cap_rows);
             errdefer first.deinit(gpa);
-            var d0 = try mtp.Draft.init(gpa, driver, stream.*, cap_rows, h.ids.len, cap_rows, e.heads);
+            var d0 = try mtp.Draft.initFor(e.kv, gpa, driver, stream.*, cap_rows, h.ids.len, cap_rows, e.heads);
             errdefer d0.deinit();
             // the head's pending-row log serves rollbacks this scratch never makes; zeroing it keeps it out of VRAM
             if (d0.log) |*b| {
